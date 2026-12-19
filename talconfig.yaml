@@ -313,6 +313,15 @@ controlPlane:
               dhcp: true
               vip:
                 ip: 10.4.0.9
+    # etcd on SD cards: 1-2.4 s fsync stalls set off elections at the 1 s default.
+    # Applied by hand Dec 19 (cargyll); bettley and allyrion take it at their next reboot.
+    # Takes effect only on reboot. See small-council plans/goldentooth-control-plane.md §1.
+    - |-
+      cluster:
+        etcd:
+          extraArgs:
+            heartbeat-interval: "500"
+            election-timeout: "5000"
 worker:
   patches:
     - |-

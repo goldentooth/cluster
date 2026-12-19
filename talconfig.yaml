@@ -1,7 +1,7 @@
 ---
 clusterName: goldentooth
 talosVersion: v1.12.5
-kubernetesVersion: v1.34.0
+kubernetesVersion: v1.34.13
 endpoint: https://cp.k8s.goldentooth.net:6443
 domain: cluster.local
 allowSchedulingOnControlPlanes: false

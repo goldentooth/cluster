@@ -87,6 +87,16 @@ nodes:
       cpu.arch: armv8.0-a
     nodeAnnotations:
       slot: 'A'
+    # etcd lives in /var on EPHEMERAL (Talos 1.12); put it on the USB SATA SSD, not the SD card.
+    # Matched by model: these adapters report no serial and a shared WWID. Honored only when
+    # EPHEMERAL is provisioned (wipe the SSD, then reset --system-labels-to-wipe EPHEMERAL).
+    volumes:
+      - name: EPHEMERAL
+        provisioning:
+          diskSelector:
+            match: disk.transport == "usb" && disk.model == "SSD 860 EVO 500G" && !system_disk
+          minSize: 20GiB
+          grow: true
   - hostname: bettley
     ipAddress: 10.4.0.11
     installDisk: /dev/mmcblk0
@@ -96,6 +106,16 @@ nodes:
       cpu.arch: armv8.0-a
     nodeAnnotations:
       slot: 'B'
+    # etcd lives in /var on EPHEMERAL (Talos 1.12); put it on the USB SATA SSD, not the SD card.
+    # Matched by model: these adapters report no serial and a shared WWID. Honored only when
+    # EPHEMERAL is provisioned (wipe the SSD, then reset --system-labels-to-wipe EPHEMERAL).
+    volumes:
+      - name: EPHEMERAL
+        provisioning:
+          diskSelector:
+            match: disk.transport == "usb" && disk.model == "CT525MX300SSD1" && !system_disk
+          minSize: 20GiB
+          grow: true
   - hostname: cargyll
     ipAddress: 10.4.0.12
     installDisk: /dev/mmcblk0
@@ -105,6 +125,16 @@ nodes:
       cpu.arch: armv8.0-a
     nodeAnnotations:
       slot: 'C'
+    # etcd lives in /var on EPHEMERAL (Talos 1.12); put it on the USB SATA SSD, not the SD card.
+    # Matched by model: these adapters report no serial and a shared WWID. Honored only when
+    # EPHEMERAL is provisioned (wipe the SSD, then reset --system-labels-to-wipe EPHEMERAL).
+    volumes:
+      - name: EPHEMERAL
+        provisioning:
+          diskSelector:
+            match: disk.transport == "usb" && disk.model == "11 120GB SSD" && !system_disk
+          minSize: 20GiB
+          grow: true
   - hostname: dalt
     ipAddress: 10.4.0.13
     installDisk: /dev/mmcblk0

@@ -313,6 +313,13 @@ controlPlane:
               dhcp: true
               vip:
                 ip: 10.4.0.9
+    # etcd metrics (plain HTTP, metrics and health only) for Prometheus's kubeEtcd
+    # scrape (gitops). Takes effect at each control plane's next reboot. Dec 20.
+    - |-
+      cluster:
+        etcd:
+          extraArgs:
+            listen-metrics-urls: http://0.0.0.0:2381
 worker:
   patches:
     - |-

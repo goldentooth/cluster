@@ -16,6 +16,13 @@ clusterPodNets:
 clusterSvcNets:
   - 10.96.0.0/12
 patches:
+  # Hardware watchdog (Dec 22, 2026): a hung kernel or a stalled reboot resets the board by itself.
+  # 15 s is the BCM2835 watchdog's ceiling; velaryon's SP5100 TCO timer is fine with it too.
+  - |-
+    apiVersion: v1alpha1
+    kind: WatchdogTimerConfig
+    device: /dev/watchdog0
+    timeout: 15s
   - |-
     cluster:
       network:

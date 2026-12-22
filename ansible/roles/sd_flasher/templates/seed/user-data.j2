@@ -35,19 +35,16 @@ write_files:
       [Manager]
       RuntimeWatchdogSec=15s
       RebootWatchdogSec=15s
-  - path: /etc/goldentooth/ntfy-topic
-    permissions: "0600"
-    content: "{{ ntfy_topic }}\n"
   - path: /etc/systemd/system/goldentooth-boot-push.service
     content: |
       [Unit]
-      Description=Push to Nathan's phone that this node booted (goldentooth)
-      # no RTC on a Pi: wait for NTP (chrony-wait), or TLS sees a 1970 clock
+      Description=Tell lefford this node booted; lefford pushes it to the phone (goldentooth, small-council infra/lefford/gt-hello)
+      # after NTP (chrony-wait): a Pi has no RTC, and the hello should carry a sane clock in the logs
       Wants=network-online.target time-sync.target
       After=network-online.target time-sync.target
       [Service]
       Type=oneshot
-      ExecStart=/bin/sh -c 'for i in 1 2 3 4 5 6; do curl -fsS -m 20 -H "Title: $(hostname) is up" -H "Tags: white_check_mark" -d "$(hostname) booted Ubuntu $(. /etc/os-release; echo $VERSION_ID) at $(hostname -I | cut -d" " -f1), kernel $(uname -r)" https://ntfy.sh/$(cat /etc/goldentooth/ntfy-topic) >/dev/null && exit 0; sleep 10; done; exit 1'
+      ExecStart=/bin/sh -c 'for i in 1 2 3 4 5 6; do curl -fsS -m 10 -o /dev/null -d host=$(hostname) --data-urlencode "os=Ubuntu $(. /etc/os-release; echo $VERSION_ID)" -d kernel=$(uname -r) {{ goldentooth_hello_url }} && exit 0; sleep 10; done; exit 1'
       [Install]
       WantedBy=multi-user.target
 runcmd:

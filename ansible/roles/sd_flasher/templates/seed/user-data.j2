@@ -1,0 +1,54 @@
+#cloud-config
+# Goldentooth Pi 4 node, written by the SD flashing station (goldentooth/cluster ansible, role sd_flasher).
+# One card for every Pi 4: the hostname comes from eth0's MAC below; the IP from the router's reservation.
+preserve_hostname: true
+bootcmd:
+  - |
+    mac=$(cat /sys/class/net/eth0/address)
+    case "$mac" in
+{% for mac, name in goldentooth_pi4_macs.items() %}
+      {{ mac }}) n={{ name }} ;;
+{% endfor %}
+      *) n=gt-$(echo "$mac" | tr -d : | tail -c 7) ;;
+    esac
+    echo "$n" > /etc/hostname
+    hostname "$n"
+    grep -q " $n\$" /etc/hosts || echo "127.0.1.1 $n" >> /etc/hosts
+users:
+  - name: nathan
+    groups: [adm, sudo]
+    shell: /bin/bash
+    lock_passwd: true
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    ssh_authorized_keys:
+{% for k in goldentooth_ssh_keys %}
+      - "{{ k }}"
+{% endfor %}
+ssh_pwauth: false
+disable_root: true
+package_update: false
+package_upgrade: false
+write_files:
+  - path: /etc/systemd/system.conf.d/90-hardware-watchdog.conf
+    content: |
+      # goldentooth: a kernel hang or a stalled reboot resets the board (BCM2835 ceiling ~15 s)
+      [Manager]
+      RuntimeWatchdogSec=15s
+      RebootWatchdogSec=15s
+  - path: /etc/goldentooth/ntfy-topic
+    permissions: "0600"
+    content: "{{ ntfy_topic }}\n"
+  - path: /etc/systemd/system/goldentooth-boot-push.service
+    content: |
+      [Unit]
+      Description=Push to Nathan's phone that this node booted (goldentooth)
+      Wants=network-online.target
+      After=network-online.target
+      [Service]
+      Type=oneshot
+      ExecStart=/bin/sh -c 'curl -fsS -m 20 -H "Title: $(hostname) is up" -H "Tags: white_check_mark" -d "$(hostname) booted Ubuntu $(. /etc/os-release; echo $VERSION_ID) at $(hostname -I | cut -d" " -f1), kernel $(uname -r)" https://ntfy.sh/$(cat /etc/goldentooth/ntfy-topic) >/dev/null || true'
+      [Install]
+      WantedBy=multi-user.target
+runcmd:
+  - [systemctl, daemon-reexec]
+  - [systemctl, enable, --now, goldentooth-boot-push.service]

@@ -1,0 +1,7 @@
+- name: Every Ubuntu node
+  hosts: pi5
+  roles: [watchdog]
+
+- name: SD flashing stations
+  hosts: flashers
+  roles: [sd_flasher]

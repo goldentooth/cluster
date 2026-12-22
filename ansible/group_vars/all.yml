@@ -1,0 +1,2 @@
+# The ntfy topic is read from the operator's keychain (macOS) at run time; never committed.
+ntfy_topic: "{{ lookup('ansible.builtin.pipe', 'security find-generic-password -s ntfy-topic -w') }}"

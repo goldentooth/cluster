@@ -1,0 +1,12 @@
+# USB vendor:product of Nathan's SD readers, lowercase hex. Empty: the station is installed but inert.
+sd_flasher_readers: []
+sd_flasher_dir: /var/lib/longhorn/sd-flash   # NVMe on the Pi 5s
+sd_flasher_default_image: pi4-eeprom-sd-then-net
+# name: {url, sha256 of the download, img: file inside a .zip (if zipped), sha256_img, label}
+sd_flasher_images:
+  pi4-eeprom-sd-then-net:
+    label: "Pi 4 bootloader recovery, boot order SD then network (0xf21)"
+    url: https://github.com/raspberrypi/rpi-eeprom/releases/download/v2026.11.17-2711-0138c0/rpi-boot-eeprom-recovery-2026-11-17-2711-vl805-000138c0-network.zip
+    sha256: 165506afa2d251b81424f2ec127359f188d9f831f256f959e9733075bfb1f044
+    img: rpi-boot-eeprom-recovery-2026-11-17-2711-vl805-000138c0-network.img
+    sha256_img: 318f876de947b9cd2310934f19a579fa2f851811454514f6db383f83cb7cb3f1

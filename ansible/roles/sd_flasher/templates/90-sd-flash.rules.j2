@@ -1,0 +1,4 @@
+# Goldentooth SD flashing station (ansible role sd_flasher). Only these readers:
+{% for r in sd_flasher_readers %}
+ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="sd[a-z]*", ATTR{size}!="0", ATTRS{idVendor}=="{{ r.split(':')[0] }}", ATTRS{idProduct}=="{{ r.split(':')[1] }}", ENV{UDISKS_IGNORE}="1", RUN+="/usr/bin/systemctl --no-block start sd-flash@%k.service"
+{% endfor %}

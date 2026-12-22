@@ -1,0 +1,11 @@
+# Hardware watchdog: a kernel hang or a stalled reboot resets the board (BCM2835 ceiling ~15 s).
+- name: systemd pets the hardware watchdog
+  ansible.builtin.copy:
+    dest: /etc/systemd/system.conf.d/90-hardware-watchdog.conf
+    content: |
+      # ansible role watchdog (goldentooth/cluster)
+      [Manager]
+      RuntimeWatchdogSec={{ watchdog_sec | default('15s') }}
+      RebootWatchdogSec={{ watchdog_sec | default('15s') }}
+    mode: "0644"
+  notify: daemon-reexec

@@ -1,0 +1,4 @@
+# Nathan's SD readers (USB vendor:product). 14cd:1212 is a generic chip ID ("Generic Mass Storage
+# Device"), shared by many cheap readers; the flasher still checks removable, card size and not-in-use.
+sd_flasher_readers:
+  - "14cd:1212"

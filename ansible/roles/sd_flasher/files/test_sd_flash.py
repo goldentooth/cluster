@@ -136,3 +136,61 @@ def test_unlisted_disk_is_silent(tmp_path, monkeypatch):
     monkeypatch.setattr(S, "check_device", lambda d, c: (_ for _ in ()).throw(S.Refused("sdb: USB x is not one of the listed readers")))
     monkeypatch.setattr(S, "notify", lambda *a: pushes.append(a))
     assert S.run("sdb") == 2 and pushes == []
+
+
+def test_format_plan_follows_sd_spec():
+    assert S.format_plan(32 * 2**30)[0:2] == ("fat32", 8192)
+    assert S.format_plan(int(29.7 * 2**30))[0] == "fat32"
+    fs, start, mkfs = S.format_plan(238 * 2**30)
+    assert (fs, start) == ("exfat", 32768) and "128K" in mkfs and "16M" in mkfs
+
+
+def test_current_name_accepts_jobs(tmp_path):
+    cur = tmp_path / "current"
+    cur.write_text("format\n")
+    assert S.current_name(CFG, str(cur)) == "format"
+    with pytest.raises(S.Refused):
+        S.current_image(CFG, str(cur))
+
+
+def _job_env(monkeypatch, tmp_path, name, run_result=None):
+    cur = tmp_path / "current"
+    cur.write_text(name + "\n")
+    pushes, cmds = [], []
+    monkeypatch.setattr(S, "load_config", lambda: CFG)
+    monkeypatch.setattr(S, "CURRENT", str(cur))
+    monkeypatch.setattr(S, "check_device", lambda d, c: 64 * 2**30)
+    monkeypatch.setattr(S, "notify", lambda t, m, p="default": pushes.append((t, m, p)))
+    monkeypatch.setattr(S, "zero", lambda d, n, size=0: cmds.append(["zero", d]))
+
+    class R:
+        returncode = 1
+        stdout = run_result or ""
+        stderr = ""
+    monkeypatch.setattr(S.subprocess, "run", lambda a, **k: (cmds.append(a), R())[1])
+    monkeypatch.setattr(S.os.path, "exists", lambda p: True)
+    return pushes, cmds
+
+
+def test_blank_job(monkeypatch, tmp_path):
+    pushes, cmds = _job_env(monkeypatch, tmp_path, "blank")
+    assert S.run("sda") == 0
+    assert ["wipefs", "-a", "/dev/sda"] in cmds and ["zero", "/dev/sda"] in cmds and ["eject", "/dev/sda"] in cmds
+    assert "blanked" in pushes[-1][1]
+
+
+def test_format_job_partitions_then_mkfs(monkeypatch, tmp_path):
+    pushes, cmds = _job_env(monkeypatch, tmp_path, "format")
+    assert S.run("sda") == 0
+    names = [c[0] for c in cmds]
+    assert names.index("sfdisk") < names.index("mkfs.exfat")
+    assert cmds[names.index("mkfs.exfat")][-1] == "/dev/sda1" and "EXFAT" in pushes[-1][1]
+
+
+def test_test_job_genuine_and_counterfeit(monkeypatch, tmp_path):
+    pushes, cmds = _job_env(monkeypatch, tmp_path, "test",
+                            "Good news: The device `/dev/sda' is the real thing\n\t         *Usable* size: 59.48 GB (124735488 blocks)\n")
+    assert S.run("sda") == 0 and "genuine, 59.48 GB usable" in pushes[-1][1]
+    pushes, cmds = _job_env(monkeypatch, tmp_path, "test",
+                            "Bad news: The device `/dev/sda' is a counterfeit of type limbo\nUsable size: 7.80 GB\n")
+    assert S.run("sda") == 1 and "COUNTERFEIT" in pushes[-1][1] and ["eject", "/dev/sda"] not in cmds

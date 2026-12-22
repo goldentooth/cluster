@@ -1,0 +1,3 @@
+- name: SD flashing stations only (no netboot restarts)
+  hosts: flashers
+  roles: [sd_flasher]

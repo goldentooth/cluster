@@ -32,11 +32,12 @@
     - {src: gt-netboot-http.service.j2, dest: /etc/systemd/system/gt-netboot-http.service}
   register: netboot_cfg
 
-- name: VIP mover
+- name: VIP mover and image server
   ansible.builtin.copy:
-    src: gt-netboot-vip.py
-    dest: /usr/local/sbin/gt-netboot-vip
+    src: "{{ item }}.py"
+    dest: "/usr/local/sbin/{{ item }}"
     mode: "0755"
+  loop: [gt-netboot-vip, gt-netboot-http]
   register: netboot_vip_bin
 
 - name: No keepalived (Cilium drops VRRP on these nodes)

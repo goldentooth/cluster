@@ -40,7 +40,10 @@ SIZE=$(wget -q -T 20 -O - "$URL.size")
 CARD=$(( $(cat /sys/block/mmcblk0/size) * 512 ))
 [ "$CARD" -ge "$SIZE" ] || retry_later "card too small"
 
-if [ "$(head -c "$SIZE" /dev/mmcblk0 | sha256sum | cut -d' ' -f1)" = "$SHA" ]; then
+# a blank or different card differs in its first MiB: only a likely match gets the full read
+HEAD_IMG=$(wget -q -T 20 -O - "$URL" | head -c 1048576 | sha256sum | cut -d' ' -f1)
+HEAD_CARD=$(head -c 1048576 /dev/mmcblk0 | sha256sum | cut -d' ' -f1)
+if [ "$HEAD_IMG" = "$HEAD_CARD" ] && [ "$(head -c "$SIZE" /dev/mmcblk0 | sha256sum | cut -d' ' -f1)" = "$SHA" ]; then
   # the card already holds the image, yet SD boot failed: hardware, not data. Don't loop.
   say "card has image yet SD boot failed - halt"
   while :; do sleep 3600; done

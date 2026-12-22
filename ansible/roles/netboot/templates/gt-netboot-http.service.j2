@@ -2,7 +2,8 @@
 Description=Goldentooth Pi 4 netboot image server :{{ netboot_http_port }} (ansible role netboot)
 After=network-online.target
 [Service]
-ExecStart=/usr/bin/python3 -I -m http.server {{ netboot_http_port }} --directory {{ netboot_root }}/http
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/gt-netboot-http {{ netboot_http_port }} {{ netboot_root }}/http
+Environment=PYTHONUNBUFFERED=1
 DynamicUser=yes
 ProtectSystem=strict
 ProtectHome=yes

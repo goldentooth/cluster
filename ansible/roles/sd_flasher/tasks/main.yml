@@ -1,6 +1,6 @@
 - name: Packages
   ansible.builtin.apt:
-    name: [unzip, util-linux, eject, xz-utils, rpi-eeprom]
+    name: [unzip, util-linux, eject, xz-utils, rpi-eeprom, f3, exfatprogs, dosfstools, fdisk]
     state: present
 
 - name: Image folder

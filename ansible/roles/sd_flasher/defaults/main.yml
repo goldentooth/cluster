@@ -30,3 +30,4 @@ sd_flasher_eeprom_images:
       TFTP_IP: "10.4.0.7"
       TFTP_PREFIX: "1"
       TFTP_PREFIX_STR: "pi4/"
+      BOOT_UART: "1"      # bootloader diagnostics on the serial console (GPIO14/15)

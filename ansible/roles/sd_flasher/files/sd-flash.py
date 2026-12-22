@@ -165,7 +165,10 @@ def run(dev):
         print(f"refused: {e}")
         return 2
     t0 = time.time()
-    if sha256_of(devpath, os.path.getsize(img["path"])) == img["sha256"]:
+    # a blank or different card differs in its first MiB: only a likely match gets the full read
+    head = 1 << 20
+    if (sha256_of(devpath, head) == sha256_of(img["path"], head)
+            and sha256_of(devpath, os.path.getsize(img["path"])) == img["sha256"]):
         verdict = "already had it"
     else:
         print(f"writing {name} ({img['path']}) to {devpath}, {size} bytes")

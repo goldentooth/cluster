@@ -1,0 +1,88 @@
+- name: Packages
+  ansible.builtin.apt:
+    name: [unzip, util-linux, eject]
+    state: present
+
+- name: Image folder
+  ansible.builtin.file:
+    path: "{{ sd_flasher_dir }}"
+    state: directory
+    mode: "0755"
+
+- name: Download images (checksum-verified)
+  ansible.builtin.get_url:
+    url: "{{ item.value.url }}"
+    dest: "{{ sd_flasher_dir }}/{{ item.value.url | basename }}"
+    checksum: "sha256:{{ item.value.sha256 }}"
+    mode: "0644"
+  loop: "{{ sd_flasher_images | dict2items }}"
+
+- name: Unzip zipped images
+  ansible.builtin.command:
+    cmd: unzip -o -j "{{ item.value.url | basename }}" "{{ item.value.img }}"
+    chdir: "{{ sd_flasher_dir }}"
+    creates: "{{ sd_flasher_dir }}/{{ item.value.img }}"
+  loop: "{{ sd_flasher_images | dict2items }}"
+  when: item.value.img is defined
+
+- name: Check the unpacked images
+  ansible.builtin.stat:
+    path: "{{ sd_flasher_dir }}/{{ item.value.img | default(item.value.url | basename) }}"
+    checksum_algorithm: sha256
+  loop: "{{ sd_flasher_images | dict2items }}"
+  register: sd_img_stat
+
+- name: Refuse an image whose checksum is wrong
+  ansible.builtin.assert:
+    that: item.stat.checksum == item.item.value.sha256_img | default(item.item.value.sha256)
+    fail_msg: "{{ item.stat.path }} has the wrong sha256"
+    quiet: true
+  loop: "{{ sd_img_stat.results }}"
+
+- name: Image index
+  ansible.builtin.set_fact:
+    sd_flasher_image_index: >-
+      {{ sd_flasher_image_index | default({}) | combine({item.key: {
+           'path': sd_flasher_dir ~ '/' ~ (item.value.img | default(item.value.url | basename)),
+           'sha256': item.value.sha256_img | default(item.value.sha256),
+           'label': item.value.label}}) }}
+  loop: "{{ sd_flasher_images | dict2items }}"
+
+- name: Config folder
+  ansible.builtin.file:
+    path: /etc/sd-flash
+    state: directory
+    mode: "0755"
+
+- name: Config
+  ansible.builtin.template:
+    src: config.json.j2
+    dest: /etc/sd-flash/config.json
+    mode: "0644"
+
+- name: Phone push topic
+  ansible.builtin.copy:
+    content: "{{ ntfy_topic }}\n"
+    dest: /etc/sd-flash/ntfy-topic
+    mode: "0600"
+  no_log: true
+
+- name: Flasher
+  ansible.builtin.copy:
+    src: sd-flash.py
+    dest: /usr/local/sbin/sd-flash
+    mode: "0755"
+
+- name: Service
+  ansible.builtin.copy:
+    src: sd-flash@.service
+    dest: /etc/systemd/system/sd-flash@.service
+    mode: "0644"
+  notify: daemon-reload
+
+- name: udev rule (only the listed readers)
+  ansible.builtin.template:
+    src: 90-sd-flash.rules.j2
+    dest: /etc/udev/rules.d/90-sd-flash.rules
+    mode: "0644"
+  notify: udev-reload

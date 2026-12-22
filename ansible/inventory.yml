@@ -1,0 +1,15 @@
+all:
+  vars:
+    ansible_user: nathan
+    ansible_become: true
+  children:
+    pi5:
+      hosts:
+        manderly: {ansible_host: 10.4.0.22}
+        norcross: {ansible_host: 10.4.0.23}
+        oakheart: {ansible_host: 10.4.0.24}
+        payne: {ansible_host: 10.4.0.25}
+    # every Ubuntu node is a station; it stays inert until one of the listed readers is plugged in
+    flashers:
+      children:
+        pi5:

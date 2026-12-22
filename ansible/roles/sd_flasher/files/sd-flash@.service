@@ -1,0 +1,10 @@
+[Unit]
+Description=Goldentooth SD flashing station: card in /dev/%i (ansible role sd_flasher)
+# one card per reader at a time; systemd will not start a second copy while this runs
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sd-flash run %i
+TimeoutStartSec=1h
+Nice=10
+IOSchedulingClass=idle

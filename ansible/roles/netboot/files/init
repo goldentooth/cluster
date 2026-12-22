@@ -1,0 +1,57 @@
+#!/bin/busybox sh
+# Goldentooth Pi 4 netboot installer (goldentooth/cluster ansible role netboot).
+# A Pi 4 whose SD card won't boot falls through to the network (EEPROM BOOT_ORDER 0xf21,
+# TFTP_IP = the netboot VIP) and lands here. It writes the station's Pi 4 card image to the
+# SD card, checks it, and reboots into it. Every step says hello to lefford (phone push).
+/bin/busybox mkdir -p /proc /sys /dev /tmp /mnt
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sysfs /sys
+/bin/busybox mount -t devtmpfs devtmpfs /dev
+/bin/busybox --install -s /bin
+export PATH=/bin
+exec >/dev/console 2>&1
+
+arg() { sed -n "s/.*\b$1=\([^ ]*\).*/\1/p" /proc/cmdline; }
+URL=$(arg gt.url); HELLO=$(arg gt.hello)
+# a kernel hang here resets the board too
+[ -c /dev/watchdog ] && watchdog -t 5 -T 15 /dev/watchdog
+insmod /lib/modules/rpmb-core.ko 2>/dev/null
+insmod /lib/modules/mmc_block.ko 2>/dev/null
+
+ip link set lo up
+ip link set eth0 up
+MAC=$(cat /sys/class/net/eth0/address)
+NAME=install-$(echo "$MAC" | tr -d : | tail -c 7)
+for i in 1 2 3 4 5 6 7 8 9 10; do udhcpc -i eth0 -s /udhcpc.sh -n -q -t 5 && break; sleep 3; done
+
+say() {  # one line to the console and, best effort, to lefford (and so the phone)
+  echo "gt-install: $*"
+  wget -q -T 10 -O /dev/null --post-data "host=$NAME&os=$(echo "$*" | tr ' ' '+')&kernel=$(uname -r)" "$HELLO" 2>/dev/null
+}
+retry_later() { say "$1"; sleep 600; reboot -f; }
+
+say "netboot installer started"
+n=0; while [ ! -b /dev/mmcblk0 ] && [ $n -lt 30 ]; do sleep 1; n=$((n+1)); done
+[ -b /dev/mmcblk0 ] || retry_later "no SD card - retry in 10 min"
+
+SHA=$(wget -q -T 20 -O - "$URL.sha256" | cut -d' ' -f1)
+SIZE=$(wget -q -T 20 -O - "$URL.size")
+[ -n "$SHA" ] && [ -n "$SIZE" ] || retry_later "image server down - retry in 10 min"
+CARD=$(( $(cat /sys/block/mmcblk0/size) * 512 ))
+[ "$CARD" -ge "$SIZE" ] || retry_later "card too small"
+
+if [ "$(head -c "$SIZE" /dev/mmcblk0 | sha256sum | cut -d' ' -f1)" = "$SHA" ]; then
+  # the card already holds the image, yet SD boot failed: hardware, not data. Don't loop.
+  say "card has image yet SD boot failed - halt"
+  while :; do sleep 3600; done
+fi
+
+say "writing card"
+wget -q -T 60 -O - "$URL" | dd of=/dev/mmcblk0 bs=4M conv=fsync 2>/dev/null
+sync
+echo 3 > /proc/sys/vm/drop_caches
+GOT=$(head -c "$SIZE" /dev/mmcblk0 | sha256sum | cut -d' ' -f1)
+[ "$GOT" = "$SHA" ] || retry_later "write did not verify - retry in 10 min"
+say "card written and verified - rebooting"
+sync
+reboot -f

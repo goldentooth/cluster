@@ -1,0 +1,55 @@
+# A Pi 4 bootloader recovery card with our own EEPROM settings (boot order, TFTP server):
+# a copy of a downloaded recovery image whose pieeprom.bin is re-configured and re-digested.
+- name: "{{ ee.key }}: build"
+  ansible.builtin.shell: |
+    set -euo pipefail
+    base={{ sd_flasher_image_index[ee.value.from].path }}
+    cfg='{{ ee.value.settings | to_json }}'
+    tag=$( { sha256sum "$base" | cut -c1-64; echo "$cfg"; } | sha256sum | cut -c1-12)
+    out={{ sd_flasher_dir }}/{{ ee.key }}-$tag.img
+    if [ -e "$out" ]; then echo "$out"; exit 0; fi
+    work=$(mktemp -d); loop=
+    cleanup() { mountpoint -q $work/m && umount $work/m; [ -n "$loop" ] && losetup -d $loop; rm -rf $work; }
+    trap cleanup EXIT
+    cp "$base" $work/img; mkdir $work/m
+    loop=$(losetup -P --show -f $work/img); udevadm settle
+    mount ${loop}p1 $work/m
+    rpi-eeprom-config $work/m/pieeprom.bin > $work/cur.txt
+    python3 - "$cfg" $work/cur.txt > $work/new.txt <<'PY'
+    import json, sys
+    want = json.loads(sys.argv[1]); seen = set(); out = []
+    for line in open(sys.argv[2]).read().splitlines():
+        k = line.split("=", 1)[0].strip()
+        if "=" in line and k in want:
+            out.append(f"{k}={want[k]}"); seen.add(k)
+        else:
+            out.append(line)
+    # new keys go into the [all] section (the last one in the file)
+    out += [f"{k}={v}" for k, v in want.items() if k not in seen]
+    print("\n".join(out))
+    PY
+    rpi-eeprom-config --config $work/new.txt --out $work/m/pieeprom.new $work/m/pieeprom.bin
+    mv $work/m/pieeprom.new $work/m/pieeprom.bin
+    rpi-eeprom-digest -i $work/m/pieeprom.bin -o $work/m/pieeprom.sig
+    rpi-eeprom-config $work/m/pieeprom.bin | grep -E '^({{ ee.value.settings.keys() | join('|') }})=' > $work/check.txt
+    sync; umount $work/m; losetup -d $loop; loop=
+    find {{ sd_flasher_dir }} -maxdepth 1 -name '{{ ee.key }}-*.img' -delete
+    mv $work/img "$out"; chmod 644 "$out"
+    cat $work/check.txt >&2
+    echo "$out"
+  args:
+    executable: /bin/bash
+  register: ee_build
+  changed_when: "'pieeprom' in ee_build.stderr or ee_build.stderr | length > 0"
+
+- name: "{{ ee.key }}: checksum"
+  ansible.builtin.stat:
+    path: "{{ ee_build.stdout_lines[-1] }}"
+    checksum_algorithm: sha256
+  register: ee_stat
+
+- name: "{{ ee.key }}: into the index"
+  ansible.builtin.set_fact:
+    sd_flasher_image_index: >-
+      {{ sd_flasher_image_index | combine({ee.key: {
+           'path': ee_stat.stat.path, 'sha256': ee_stat.stat.checksum, 'label': ee.value.label}}) }}

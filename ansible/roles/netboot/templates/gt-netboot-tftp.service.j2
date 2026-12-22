@@ -1,0 +1,9 @@
+[Unit]
+Description=Goldentooth Pi 4 netboot TFTP on {{ netboot_vip }} (ansible role netboot)
+After=network-online.target
+Wants=network-online.target
+[Service]
+ExecStart=/usr/sbin/dnsmasq -k --conf-file=/etc/gt-netboot/dnsmasq.conf
+Restart=always
+[Install]
+WantedBy=multi-user.target

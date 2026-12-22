@@ -1,0 +1,59 @@
+- name: Packages
+  ansible.builtin.apt:
+    name: [dnsmasq-base, busybox-static, cpio, zstd, file, iputils-arping]
+    state: present
+
+- name: Folders
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop: ["{{ netboot_root }}", /etc/gt-netboot]
+
+- name: Installer and boot files
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "/etc/gt-netboot/{{ item }}"
+    mode: "0755"
+  loop: [init, udhcpc.sh]
+
+- name: Configs
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: "{{ item.mode | default('0644') }}"
+  loop:
+    - {src: config.txt.j2, dest: /etc/gt-netboot/config.txt}
+    - {src: cmdline.txt.j2, dest: /etc/gt-netboot/cmdline.txt}
+    - {src: dnsmasq.conf.j2, dest: /etc/gt-netboot/dnsmasq.conf}
+    - {src: build-tree.sh.j2, dest: /usr/local/sbin/gt-netboot-build, mode: "0755"}
+    - {src: gt-netboot-vip.service.j2, dest: /etc/systemd/system/gt-netboot-vip.service}
+    - {src: gt-netboot-tftp.service.j2, dest: /etc/systemd/system/gt-netboot-tftp.service}
+    - {src: gt-netboot-http.service.j2, dest: /etc/systemd/system/gt-netboot-http.service}
+  register: netboot_cfg
+
+- name: VIP mover
+  ansible.builtin.copy:
+    src: gt-netboot-vip.py
+    dest: /usr/local/sbin/gt-netboot-vip
+    mode: "0755"
+  register: netboot_vip_bin
+
+- name: No keepalived (Cilium drops VRRP on these nodes)
+  ansible.builtin.apt:
+    name: keepalived
+    state: absent
+    purge: true
+
+- name: Build the netboot tree from the current card image
+  ansible.builtin.command: /usr/local/sbin/gt-netboot-build
+  register: netboot_build
+  changed_when: "'unchanged' not in netboot_build.stdout"
+
+- name: Services
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: true
+    state: "{{ 'restarted' if (netboot_cfg.changed or netboot_vip_bin.changed) else 'started' }}"
+    daemon_reload: true
+  loop: [gt-netboot-tftp, gt-netboot-http, gt-netboot-vip]

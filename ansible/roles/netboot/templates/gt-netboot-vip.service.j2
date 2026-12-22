@@ -1,0 +1,10 @@
+[Unit]
+Description=Goldentooth Pi 4 netboot VIP {{ netboot_vip }} ({{ 'primary' if groups['netboot'][0] == inventory_hostname else 'backup' }}; ansible role netboot)
+After=network-online.target gt-netboot-tftp.service gt-netboot-http.service
+Wants=network-online.target
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/gt-netboot-vip {{ netboot_vip }}/24 eth0 {{ 'primary' if groups['netboot'][0] == inventory_hostname else 'backup' }} {{ hostvars[(groups['netboot'] | reject('equalto', inventory_hostname) | first)].ansible_host }} {{ netboot_http_port }}
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+[Install]
+WantedBy=multi-user.target

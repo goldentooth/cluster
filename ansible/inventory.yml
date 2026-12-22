@@ -13,3 +13,8 @@ all:
     flashers:
       children:
         pi5:
+    # Pi 4 netboot host services (role netboot); the first listed holds the VIP when healthy
+    netboot:
+      hosts:
+        manderly:
+        oakheart:

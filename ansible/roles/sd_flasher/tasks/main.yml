@@ -1,6 +1,6 @@
 - name: Packages
   ansible.builtin.apt:
-    name: [unzip, util-linux, eject, xz-utils]
+    name: [unzip, util-linux, eject, xz-utils, rpi-eeprom]
     state: present
 
 - name: Image folder
@@ -52,6 +52,11 @@
   ansible.builtin.include_tasks: build.yml
   loop: "{{ sd_flasher_built_images | dict2items }}"
   loop_control: {loop_var: img, label: "{{ img.key }}"}
+
+- name: EEPROM recovery cards with our settings
+  ansible.builtin.include_tasks: eeprom.yml
+  loop: "{{ sd_flasher_eeprom_images | dict2items }}"
+  loop_control: {loop_var: ee, label: "{{ ee.key }}"}
 
 - name: Config folder
   ansible.builtin.file:

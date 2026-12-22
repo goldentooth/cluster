@@ -1,0 +1,7 @@
+# Pi 4 netboot, as host services on two Pi 5s (not in Kubernetes, so it works when the cluster doesn't).
+netboot_vip: 10.4.0.7            # UniFi pool is .100-.254; .8 is the old in-cluster netboot, .9 the Talos API VIP
+netboot_vrid: 47
+netboot_http_port: 8792
+netboot_tftp_prefix: pi4/        # matches the EEPROM's TFTP_PREFIX_STR (station image pi4-eeprom-gt-netboot)
+netboot_image: pi4-ubuntu-26.04  # the sd_flasher image the installer writes
+netboot_root: /var/lib/longhorn/gt-netboot

@@ -18,3 +18,15 @@ sd_flasher_built_images:
     base_url: https://cdimage.ubuntu.com/releases/26.04.1/release/ubuntu-26.04.1-preinstalled-server-arm64+raspi.img.xz
     # from SHA256SUMS, whose signature checked out against the Ubuntu CD image key 843938DF228D22F7B3742BC0D94AA3F0EFE21092 (Dec 22)
     base_sha256: d59ef9c6e85b906995501f166d00726ab80b59be7b65cdeac0fa31b996053e13
+
+# Pi 4 bootloader recovery cards with our EEPROM settings. pi4-eeprom-gt-netboot points a Pi 4 at the
+# new netboot (role netboot): SD first, then network from the netboot VIP, files under pi4/.
+sd_flasher_eeprom_images:
+  pi4-eeprom-gt-netboot:
+    label: "Pi 4 bootloader: SD, then Goldentooth netboot (10.4.0.7, pi4/)"
+    from: pi4-eeprom-sd-then-net
+    settings:
+      BOOT_ORDER: "0xf21"
+      TFTP_IP: "10.4.0.7"
+      TFTP_PREFIX: "1"
+      TFTP_PREFIX_STR: "pi4/"

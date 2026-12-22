@@ -1,4 +1,6 @@
-# managed by ansible (goldentooth/cluster roles/k3s); generated from `kube-vip manifest pod --controlplane --arp --leaderElection`
+# managed by ansible (goldentooth/cluster roles/k3s); generated from `kube-vip manifest pod --controlplane --services --arp --leaderElection` (v1.3.2).
+# Services mode: LoadBalancer Services get the address in their kube-vip.io/loadbalancerIPs annotation;
+# the leader of plndr-svcs-lock answers ARP for them.
 apiVersion: v1
 kind: Pod
 metadata:
@@ -16,6 +18,8 @@ spec:
     - {name: vip_subnet, value: "32"}
     - {name: cp_enable, value: "true"}
     - {name: cp_namespace, value: kube-system}
+    - {name: svc_enable, value: "true"}
+    - {name: svc_leasename, value: plndr-svcs-lock}
     - {name: vip_leaderelection, value: "true"}
     - {name: vip_leasename, value: plndr-cp-lock}
     - {name: vip_leaseduration, value: "15"}

@@ -5,3 +5,7 @@
 - name: SD flashing stations
   hosts: flashers
   roles: [sd_flasher]
+
+- name: Pi 4 netboot (needs the station's card image)
+  hosts: netboot
+  roles: [netboot]

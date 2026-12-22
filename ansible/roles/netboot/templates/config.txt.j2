@@ -1,0 +1,7 @@
+# Goldentooth Pi 4 netboot installer (ansible role netboot)
+[all]
+arm_64bit=1
+kernel=vmlinuz
+initramfs installer.img followkernel
+enable_uart=1
+dtparam=watchdog=on

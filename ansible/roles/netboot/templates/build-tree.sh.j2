@@ -1,0 +1,52 @@
+#!/bin/bash
+# Build the Pi 4 netboot tree from the station's current Pi 4 card image (ansible role netboot).
+# Same kernel and modules as the card, so what installs is what then boots.
+set -euo pipefail
+ROOT={{ netboot_root }}
+IMG=$(python3 -c 'import json; print(json.load(open("/etc/sd-flash/config.json"))["images"]["{{ netboot_image }}"]["path"])')
+SHA=$(python3 -c 'import json; print(json.load(open("/etc/sd-flash/config.json"))["images"]["{{ netboot_image }}"]["sha256"])')
+INPUTS=$(cat /usr/local/sbin/gt-netboot-build /etc/gt-netboot/init /etc/gt-netboot/udhcpc.sh /etc/gt-netboot/config.txt /etc/gt-netboot/cmdline.txt /usr/bin/busybox | sha256sum | cut -c1-16)
+STAMP="$IMG $SHA $INPUTS"
+[ "$(cat $ROOT/stamp 2>/dev/null)" = "$STAMP" ] && { echo unchanged; exit 0; }
+
+work=$(mktemp -d); mnt1=$work/p1; mnt2=$work/p2; mkdir -p $mnt1 $mnt2
+loop=$(losetup -P -r --show -f "$IMG")
+cleanup() { umount $mnt1 $mnt2 2>/dev/null || true; losetup -d $loop; rm -rf $work; }
+trap cleanup EXIT
+udevadm settle
+mount -o ro ${loop}p1 $mnt1
+mount -o ro ${loop}p2 $mnt2
+KVER=$(ls $mnt2/lib/modules | head -1)
+
+# initramfs: static busybox, the two modules the SD card needs, the installer
+ir=$work/initramfs; mkdir -p $ir/bin $ir/dev $ir/lib/modules
+cp /usr/bin/busybox $ir/bin/busybox
+file $ir/bin/busybox | grep -q "statically linked" || { echo "busybox is not static"; exit 1; }
+for m in drivers/misc/rpmb-core drivers/mmc/core/mmc_block; do
+  zstd -q -d -o $ir/lib/modules/$(basename $m).ko $mnt2/lib/modules/$KVER/kernel/$m.ko.zst
+done
+install -m 755 /etc/gt-netboot/init $ir/init
+install -m 755 /etc/gt-netboot/udhcpc.sh $ir/udhcpc.sh
+mknod -m 600 $ir/dev/console c 5 1
+(cd $ir && find . | cpio -o -H newc --quiet | gzip -9) > $work/installer.img
+
+# TFTP tree for the Pi 4 firmware (TFTP_PREFIX_STR {{ netboot_tftp_prefix }})
+t=$ROOT/tftp.new/{{ netboot_tftp_prefix }}; rm -rf $ROOT/tftp.new; mkdir -p $t
+cp $mnt1/start4.elf $mnt1/fixup4.dat $t/
+cp $mnt1/current/bcm2711-*.dtb $t/
+cp -r $mnt1/current/overlays $t/
+cp $mnt1/current/vmlinuz $t/
+cp /etc/gt-netboot/config.txt /etc/gt-netboot/cmdline.txt $work/installer.img $t/
+chmod -R a+rX $ROOT/tftp.new
+chown -R nobody:nogroup $ROOT/tftp.new   # dnsmasq tftp-secure serves only these
+
+# HTTP: the card image itself (hard link, same disk) and its checksum and size
+h=$ROOT/http.new; rm -rf $h; mkdir -p $h
+ln "$IMG" $h/pi4.img
+echo "$SHA  pi4.img" > $h/pi4.img.sha256
+stat -c %s "$IMG" > $h/pi4.img.size
+chmod a+rX $h $h/*
+
+for d in tftp http; do rm -rf $ROOT/$d.old; [ -e $ROOT/$d ] && mv $ROOT/$d $ROOT/$d.old; mv $ROOT/$d.new $ROOT/$d; rm -rf $ROOT/$d.old; done
+echo "$STAMP" > $ROOT/stamp
+echo "built: kernel $KVER, image $(basename $IMG)"

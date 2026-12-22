@@ -1,0 +1,13 @@
+# goldentooth/cluster ansible role netboot: TFTP only (no DNS, no DHCP), on the netboot VIP only.
+port=0
+enable-tftp
+# serve only files owned by nobody (the build chowns the tree): nothing outside it qualifies
+tftp-secure
+tftp-root={{ netboot_root }}/tftp
+bind-dynamic
+listen-address={{ netboot_vip }}
+except-interface=lo
+no-resolv
+no-hosts
+user=nobody
+log-facility=-

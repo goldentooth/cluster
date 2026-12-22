@@ -1,0 +1,24 @@
+# managed by ansible (goldentooth/cluster roles/k3s)
+[Unit]
+Description=k3s {{ k3s_role }} ({{ k3s_version }})
+Documentation=https://docs.k3s.io
+Wants=network-online.target time-sync.target
+After=network-online.target time-sync.target
+
+[Service]
+Type=notify
+ExecStartPre=-/sbin/modprobe br_netfilter
+ExecStartPre=-/sbin/modprobe overlay
+ExecStart=/usr/local/bin/k3s {{ 'server' if k3s_role == 'server' else 'agent' }}
+KillMode=process
+Delegate=yes
+LimitNOFILE=1048576
+LimitNPROC=infinity
+LimitCORE=infinity
+TasksMax=infinity
+TimeoutStartSec=0
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

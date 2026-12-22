@@ -1,0 +1,22 @@
+# k3s for Goldentooth (plans/goldentooth-k3s-step4.md in small-council).
+# Binary pinned by version and checksum; no install script.
+k3s_version: v1.36.8+k3s1
+k3s_sha256:
+  arm64: dff6dde891bb7f08b23b78380e000514688c02253843a3790e3ea917ddb1c233
+  amd64: 6f549a6b19f92a3626de9490ac63ae5286504e42de05aca58de85a7d95ac0ae8
+
+# API address: kube-vip (ARP + leader election, no VRRP) on the servers
+k3s_api_vip: 10.4.0.6
+k3s_api_name: k3s.goldentooth.net
+k3s_vip_interface: eth0
+k3s_kube_vip_image: ghcr.io/kube-vip/kube-vip:v1.3.2@sha256:50b25c001fe19628a932b42ec6f8ec31bb65a5e1811a723a57ceddbc5cd5aade
+
+# Default data dir; Pi 5s override it to their NVMe (host_vars), so etcd never writes to SD there
+k3s_data_dir: /var/lib/rancher/k3s
+
+# The first server initialises embedded etcd; the rest join through the VIP.
+# Set on exactly one host, once; after that every server joins through the VIP.
+k3s_cluster_init: false
+
+# Bundled components replaced by the gitops versions (Cilium, MetalLB, CoreDNS, local-path, metrics-server, gateway)
+k3s_disable: [traefik, servicelb, local-storage, metrics-server, coredns]

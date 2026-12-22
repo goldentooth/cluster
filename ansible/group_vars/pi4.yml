@@ -1,0 +1,5 @@
+# Pi 4s are reinstalled by netboot and come back with new SSH host keys. Their keys live in a
+# separate known_hosts that accepts a key on first contact; after a reinstall:
+#   ssh-keygen -R <ip> -f ~/.ssh/known_hosts_goldentooth_pi4
+# (Later: host certificates from small-council's ssh-ca in the card image, so no file at all.)
+ansible_ssh_common_args: "-o UserKnownHostsFile=~/.ssh/known_hosts_goldentooth_pi4 -o StrictHostKeyChecking=accept-new"

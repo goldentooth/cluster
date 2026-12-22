@@ -1,0 +1,41 @@
+# managed by ansible (goldentooth/cluster roles/k3s); generated from `kube-vip manifest pod --controlplane --arp --leaderElection`
+apiVersion: v1
+kind: Pod
+metadata:
+  name: kube-vip
+  namespace: kube-system
+spec:
+  containers:
+  - args: [manager]
+    env:
+    - {name: vip_arp, value: "true"}
+    - {name: port, value: "6443"}
+    - name: vip_nodename
+      valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+    - {name: vip_interface, value: {{ k3s_vip_interface }}}
+    - {name: vip_subnet, value: "32"}
+    - {name: cp_enable, value: "true"}
+    - {name: cp_namespace, value: kube-system}
+    - {name: vip_leaderelection, value: "true"}
+    - {name: vip_leasename, value: plndr-cp-lock}
+    - {name: vip_leaseduration, value: "15"}
+    - {name: vip_renewdeadline, value: "10"}
+    - {name: vip_retryperiod, value: "2"}
+    - {name: address, value: {{ k3s_api_vip }}}
+    - {name: prometheus_server, value: ":2112"}
+    image: {{ k3s_kube_vip_image }}
+    imagePullPolicy: IfNotPresent
+    name: kube-vip
+    securityContext:
+      capabilities:
+        add: [NET_ADMIN, NET_RAW]
+        drop: [ALL]
+    volumeMounts:
+    - {mountPath: /etc/kubernetes/admin.conf, name: kubeconfig, readOnly: true}
+  hostAliases:
+  - hostnames: [kubernetes]
+    ip: 127.0.0.1
+  hostNetwork: true
+  volumes:
+  - name: kubeconfig
+    hostPath: {path: /etc/rancher/k3s/k3s.yaml, type: File}

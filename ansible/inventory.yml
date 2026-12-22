@@ -9,6 +9,22 @@ all:
         norcross: {ansible_host: 10.4.0.23}
         oakheart: {ansible_host: 10.4.0.24}
         payne: {ansible_host: 10.4.0.25}
+    # Pi 4s on Ubuntu (left Talos); netboot-installed, disposable
+    pi4:
+      hosts:
+        dalt: {ansible_host: 10.4.0.13}
+    # new cluster (plans/goldentooth-k3s-step4.md). Seed servers on Pi 4s; Pi 5s replace them in 4.4.
+    k3s_servers:
+      vars: {k3s_role: server}
+      hosts:
+        dalt: {k3s_cluster_init: true}
+    k3s_agents:
+      vars: {k3s_role: agent}
+      hosts: {}
+    k3s:
+      children:
+        k3s_servers:
+        k3s_agents:
     # every Ubuntu node is a station; it stays inert until one of the listed readers is plugged in
     flashers:
       children:

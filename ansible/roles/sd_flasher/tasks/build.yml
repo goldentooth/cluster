@@ -1,0 +1,80 @@
+# Build one seeded image: a signed upstream base + a cloud-init NoCloud seed on its boot partition.
+# The output name carries a hash of base and seed, so any change makes a new image and the old one goes.
+- name: "{{ img.key }}: base image (checksum from the signed SHA256SUMS)"
+  ansible.builtin.get_url:
+    url: "{{ img.value.base_url }}"
+    dest: "{{ sd_flasher_dir }}/{{ img.value.base_url | basename }}"
+    checksum: "sha256:{{ img.value.base_sha256 }}"
+    mode: "0644"
+
+- name: "{{ img.key }}: seed folder"
+  ansible.builtin.file:
+    path: "{{ sd_flasher_dir }}/seeds/{{ img.key }}"
+    state: directory
+    mode: "0700"
+
+- name: "{{ img.key }}: seed files"
+  ansible.builtin.template:
+    src: "seed/{{ f }}.j2"
+    dest: "{{ sd_flasher_dir }}/seeds/{{ img.key }}/{{ f }}"
+    mode: "0600"
+  loop: [user-data, meta-data, network-config]
+  loop_control: {loop_var: f}
+
+- name: "{{ img.key }}: build hash"
+  ansible.builtin.shell: |
+    set -o pipefail
+    { echo {{ img.value.base_sha256 }}; cat user-data meta-data network-config; } | sha256sum | cut -c1-12
+  args:
+    chdir: "{{ sd_flasher_dir }}/seeds/{{ img.key }}"
+    executable: /bin/bash
+  register: build_hash
+  changed_when: false
+
+- name: "{{ img.key }}: build"
+  ansible.builtin.shell: |
+    set -euo pipefail
+    out={{ sd_flasher_dir }}/{{ img.key }}-{{ build_hash.stdout }}.img
+    tmp=$out.partial
+    mnt=$(mktemp -d)
+    loop=
+    cleanup() { mountpoint -q "$mnt" && umount "$mnt"; [ -n "$loop" ] && losetup -d "$loop"; rmdir "$mnt"; rm -f "$tmp"; }
+    trap cleanup EXIT
+    xz -dc -T0 {{ sd_flasher_dir }}/{{ img.value.base_url | basename }} > "$tmp"
+    loop=$(losetup -P --show -f "$tmp")
+    udevadm settle
+    [ "$(blkid -o value -s LABEL ${loop}p1)" = system-boot ] || { echo "p1 is not system-boot"; exit 1; }
+    mount ${loop}p1 "$mnt"
+    install -m 0644 {{ sd_flasher_dir }}/seeds/{{ img.key }}/user-data {{ sd_flasher_dir }}/seeds/{{ img.key }}/meta-data {{ sd_flasher_dir }}/seeds/{{ img.key }}/network-config "$mnt"/
+    sync
+    umount "$mnt"
+    losetup -d "$loop"; loop=
+    mv "$tmp" "$out"
+  args:
+    executable: /bin/bash
+    creates: "{{ sd_flasher_dir }}/{{ img.key }}-{{ build_hash.stdout }}.img"
+
+- name: "{{ img.key }}: older builds"
+  ansible.builtin.find:
+    paths: "{{ sd_flasher_dir }}"
+    patterns: "{{ img.key }}-*.img"
+  register: old_builds
+
+- name: "{{ img.key }}: remove older builds"
+  ansible.builtin.file:
+    path: "{{ b.path }}"
+    state: absent
+  loop: "{{ old_builds.files | rejectattr('path', 'search', build_hash.stdout) | list }}"
+  loop_control: {loop_var: b, label: "{{ b.path }}"}
+
+- name: "{{ img.key }}: checksum"
+  ansible.builtin.stat:
+    path: "{{ sd_flasher_dir }}/{{ img.key }}-{{ build_hash.stdout }}.img"
+    checksum_algorithm: sha256
+  register: built
+
+- name: "{{ img.key }}: into the index"
+  ansible.builtin.set_fact:
+    sd_flasher_image_index: >-
+      {{ sd_flasher_image_index | default({}) | combine({img.key: {
+           'path': built.stat.path, 'sha256': built.stat.checksum, 'label': img.value.label}}) }}

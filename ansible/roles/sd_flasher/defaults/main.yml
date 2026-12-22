@@ -1,7 +1,7 @@
 # USB vendor:product of Nathan's SD readers, lowercase hex. Empty: the station is installed but inert.
 sd_flasher_readers: []
 sd_flasher_dir: /var/lib/longhorn/sd-flash   # NVMe on the Pi 5s
-sd_flasher_default_image: pi4-eeprom-sd-then-net
+sd_flasher_default_image: pi4-ubuntu-26.04   # `sudo sd-flash use pi4-eeprom-sd-then-net` for a recovery card
 # name: {url, sha256 of the download, img: file inside a .zip (if zipped), sha256_img, label}
 sd_flasher_images:
   pi4-eeprom-sd-then-net:
@@ -10,3 +10,11 @@ sd_flasher_images:
     sha256: 165506afa2d251b81424f2ec127359f188d9f831f256f959e9733075bfb1f044
     img: rpi-boot-eeprom-recovery-2026-11-17-2711-vl805-000138c0-network.img
     sha256_img: 318f876de947b9cd2310934f19a579fa2f851811454514f6db383f83cb7cb3f1
+
+# Images built on the station: a signed upstream base plus a cloud-init seed (templates/seed/).
+sd_flasher_built_images:
+  pi4-ubuntu-26.04:
+    label: "Goldentooth Pi 4 node: Ubuntu 26.04.1 LTS server, names itself by MAC"
+    base_url: https://cdimage.ubuntu.com/releases/26.04.1/release/ubuntu-26.04.1-preinstalled-server-arm64+raspi.img.xz
+    # from SHA256SUMS, whose signature checked out against the Ubuntu CD image key 843938DF228D22F7B3742BC0D94AA3F0EFE21092 (Dec 22)
+    base_sha256: d59ef9c6e85b906995501f166d00726ab80b59be7b65cdeac0fa31b996053e13

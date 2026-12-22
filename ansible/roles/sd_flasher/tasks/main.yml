@@ -1,6 +1,6 @@
 - name: Packages
   ansible.builtin.apt:
-    name: [unzip, util-linux, eject]
+    name: [unzip, util-linux, eject, xz-utils]
     state: present
 
 - name: Image folder
@@ -47,6 +47,11 @@
            'sha256': item.value.sha256_img | default(item.value.sha256),
            'label': item.value.label}}) }}
   loop: "{{ sd_flasher_images | dict2items }}"
+
+- name: Seeded images (built here)
+  ansible.builtin.include_tasks: build.yml
+  loop: "{{ sd_flasher_built_images | dict2items }}"
+  loop_control: {loop_var: img, label: "{{ img.key }}"}
 
 - name: Config folder
   ansible.builtin.file:

@@ -1,2 +1,23 @@
 # The ntfy topic is read from the operator's keychain (macOS) at run time; never committed.
 ntfy_topic: "{{ lookup('ansible.builtin.pipe', 'security find-generic-password -s ntfy-topic -w') }}"
+
+# Public keys allowed to log in as nathan on new nodes.
+goldentooth_ssh_keys:
+  - "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQDDl4yAh6KtLO0E6/faWBt3LxMCVMXXooGqUBm+63XI6ckHtt8jEBh1XgzMYLWqpoCpt69uk131HUrzFjXl1kDJ8Ttqx/CvakJkMv/iJ2Ofzjx0NVHr46/tcDvpDyDYMcY6kj1ZjvfJfuh1OSdyeS/VfXsyIIj3GlnxiCugyg+ocHXjMqyCerxgDJGbXck5aip7sAcHvKIAAYGAlt6WN6398SbFmdKg3Y0H+AxWm/4HvKuecC1oRvBVtXfQoASWKkaEuiNOWT5WREazxAAJqWnuzKTk5nWPjiYuC4pvUPPyfncoRBrutodTJoZ5QYuKfPoHgFz6s0lJKi2qTXm4FSJyQ7ZyKLnFw1Rfj2EhG7TytadcvqbbPw7TVlhKFjnebYC8A4zgBCRXlZLfQBSjbrh0WOPh5Rw1pqdX0jLTYl3rqnSta1EubLmzNuvBypO6I69tdS0OUr6DTYomZha95A/Qb1vZWrBXABPrzs4x8t6ItnDAoIchaxuljFpCqasRnf7C7IaitjOFWAproMtDlqg+1Lyu5gAfK3b3S1V8T9y2Xp2oQ1kcWEb1fkk0o9KFN9g3xDWUzSHWk/vLZVGzTBEceYqMTYYqhNjWje8e1m9HEEQXi+QNTWJx1FuZmjAHPeALb3JgDOFZoJt0gD4P4QgeKYpkoAvIVkOjXXKHTgiytQ== nathan@greyjoy"
+
+# Pi 4 MACs (eth0) -> hostname, from gitops netboot matchbox-groups. A card is the same for every
+# Pi 4; on first boot it names itself from this table (unknown MAC: gt-<mac tail>). IPs come from
+# the router's DHCP reservations (dalt .13 ... lipps .21).
+goldentooth_pi4_macs:
+  "d8:3a:dd:8a:7d:aa": allyrion
+  "d8:3a:dd:89:c1:0b": bettley
+  "d8:3a:dd:8a:7d:ef": cargyll
+  "d8:3a:dd:8a:7e:9a": dalt
+  "d8:3a:dd:8a:80:3c": erenford
+  "d8:3a:dd:89:ef:61": fenn
+  "d8:3a:dd:89:aa:7d": gardener
+  "d8:3a:dd:89:f9:23": harlton
+  "d8:3a:dd:89:fa:fc": inchfield
+  "d8:3a:dd:89:f0:4b": jast
+  "dc:a6:32:8f:48:50": karstark
+  "dc:a6:32:8c:98:75": lipps

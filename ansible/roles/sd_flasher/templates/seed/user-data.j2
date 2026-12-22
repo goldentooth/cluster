@@ -42,13 +42,15 @@ write_files:
     content: |
       [Unit]
       Description=Push to Nathan's phone that this node booted (goldentooth)
-      Wants=network-online.target
-      After=network-online.target
+      # no RTC on a Pi: wait for NTP (chrony-wait), or TLS sees a 1970 clock
+      Wants=network-online.target time-sync.target
+      After=network-online.target time-sync.target
       [Service]
       Type=oneshot
-      ExecStart=/bin/sh -c 'curl -fsS -m 20 -H "Title: $(hostname) is up" -H "Tags: white_check_mark" -d "$(hostname) booted Ubuntu $(. /etc/os-release; echo $VERSION_ID) at $(hostname -I | cut -d" " -f1), kernel $(uname -r)" https://ntfy.sh/$(cat /etc/goldentooth/ntfy-topic) >/dev/null || true'
+      ExecStart=/bin/sh -c 'for i in 1 2 3 4 5 6; do curl -fsS -m 20 -H "Title: $(hostname) is up" -H "Tags: white_check_mark" -d "$(hostname) booted Ubuntu $(. /etc/os-release; echo $VERSION_ID) at $(hostname -I | cut -d" " -f1), kernel $(uname -r)" https://ntfy.sh/$(cat /etc/goldentooth/ntfy-topic) >/dev/null && exit 0; sleep 10; done; exit 1'
       [Install]
       WantedBy=multi-user.target
 runcmd:
   - [systemctl, daemon-reexec]
+  - [systemctl, enable, chrony-wait.service]
   - [systemctl, enable, --now, goldentooth-boot-push.service]

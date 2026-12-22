@@ -1,0 +1,2 @@
+# Join token: Vaultwarden "Machine secrets" item goldentooth/k3s-token, read through small-council's council-cli.sh
+k3s_token: "{{ lookup('ansible.builtin.pipe', '~/Projects/ndouglas/small-council/infra/vaultwarden/council-cli.sh bw get password goldentooth/k3s-token') }}"

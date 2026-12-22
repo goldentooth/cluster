@@ -1,0 +1,29 @@
+# managed by ansible (goldentooth/cluster roles/k3s)
+data-dir: {{ k3s_data_dir }}
+node-name: {{ inventory_hostname }}
+node-ip: {{ ansible_host }}
+token-file: /etc/rancher/k3s/token
+{% if k3s_role == 'server' %}
+{% if k3s_cluster_init %}
+cluster-init: true
+{% else %}
+server: https://{{ k3s_api_vip }}:6443
+{% endif %}
+tls-san:
+  - {{ k3s_api_vip }}
+  - {{ k3s_api_name }}
+disable:
+{% for d in k3s_disable %}
+  - {{ d }}
+{% endfor %}
+flannel-backend: none
+disable-network-policy: true
+disable-kube-proxy: true
+disable-cloud-controller: false
+write-kubeconfig-mode: "0600"
+etcd-snapshot-schedule-cron: "17 */6 * * *"
+etcd-snapshot-retention: 28
+secrets-encryption: true
+{% else %}
+server: https://{{ k3s_api_vip }}:6443
+{% endif %}

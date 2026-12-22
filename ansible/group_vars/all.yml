@@ -21,3 +21,6 @@ goldentooth_pi4_macs:
   "d8:3a:dd:89:f0:4b": jast
   "dc:a6:32:8f:48:50": karstark
   "dc:a6:32:8c:98:75": lipps
+
+# New nodes say hello here on every boot; lefford holds the ntfy topic and relays (no secret on the cards).
+goldentooth_hello_url: http://192.168.1.182:8791/up

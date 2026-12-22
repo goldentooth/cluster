@@ -16,9 +16,6 @@ disable:
 {% for d in k3s_disable %}
   - {{ d }}
 {% endfor %}
-flannel-backend: none
-disable-network-policy: true
-disable-kube-proxy: true
 disable-cloud-controller: false
 write-kubeconfig-mode: "0600"
 etcd-snapshot-schedule-cron: "17 */6 * * *"

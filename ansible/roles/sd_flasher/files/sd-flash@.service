@@ -4,6 +4,7 @@ Description=Goldentooth SD flashing station: card in /dev/%i (ansible role sd_fl
 
 [Service]
 Type=oneshot
+Environment=PYTHONUNBUFFERED=1
 ExecStart=/usr/local/sbin/sd-flash run %i
 TimeoutStartSec=1h
 Nice=10

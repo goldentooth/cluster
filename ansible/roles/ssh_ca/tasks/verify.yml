@@ -124,3 +124,9 @@
   ansible.builtin.command: systemctl stop ssh-ca-revert.timer  # noqa: command-instead-of-module
   changed_when: true
   when: ssh_ca_verify_cert_path | length > 0 or ssh_ca_unverified_keep | bool
+
+- name: The new host certificate has passed a login (or the operator keeps it)
+  ansible.builtin.file:
+    path: "{{ ssh_ca_backup_dir }}/host-cert.unverified"
+    state: absent
+  when: ssh_ca_verify_cert_path | length > 0 or ssh_ca_unverified_keep | bool

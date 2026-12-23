@@ -13,6 +13,16 @@
     path: "{{ ssh_ca_host_cert_path }}"
   register: ssh_ca_cert_stat
 
+# Without the CA key the role cannot tell whether an existing certificate was signed by the right CA (an old CA's
+# certificate would be kept for its remaining life), so an existing certificate requires it.
+- name: A host certificate that exists can be checked against the host CA
+  ansible.builtin.assert:
+    that: (not ssh_ca_cert_stat.stat.exists) or ssh_ca_host_ca_pubkey | length > 0
+    fail_msg: >-
+      {{ ssh_ca_host_cert_path }} exists on {{ inventory_hostname }} but ssh_ca_host_ca_pubkey is not set: the role
+      cannot tell which CA signed it. Set ssh_ca_host_ca_pubkey (the host CA public key line).
+    quiet: true
+
 - name: Host public key (the one sshd presents)
   ansible.builtin.slurp:
     src: "{{ ssh_ca_host_key_path }}.pub"
@@ -233,12 +243,45 @@
       become: false
       register: ssh_ca_signed_cert
 
+    # The certificate being replaced is kept, with a marker saying the new one has not passed a login yet. The revert
+    # script (rescue, or the timer) puts it back; a later run sees the marker and verifies again instead of calling
+    # a never-verified certificate "current". An earlier unverified certificate does not overwrite the kept one.
+    - name: Backup directory
+      ansible.builtin.file:
+        path: "{{ ssh_ca_backup_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: A new certificate from an earlier run was never verified
+      ansible.builtin.stat:
+        path: "{{ ssh_ca_backup_dir }}/host-cert.unverified"
+      register: ssh_ca_cert_marker
+
+    - name: Keep the certificate being replaced
+      ansible.builtin.copy:
+        src: "{{ ssh_ca_host_cert_path }}"
+        dest: "{{ ssh_ca_backup_dir }}/host-cert.prev"
+        remote_src: true
+        owner: "{{ ssh_ca_owner }}"
+        group: "{{ ssh_ca_group }}"
+        mode: "0600"
+      when: ssh_ca_cert_stat.stat.exists and not ssh_ca_cert_marker.stat.exists
+
     - name: Install the host certificate
       ansible.builtin.copy:
         content: "{{ ssh_ca_signed_cert.content | b64decode }}"
         dest: "{{ ssh_ca_host_cert_path }}"
         mode: "0644"
       register: ssh_ca_cert_install
+
+    - name: Mark the new certificate as not yet verified
+      ansible.builtin.copy:
+        content: "installed by the ssh_ca role; removed once a certificate login worked\n"
+        dest: "{{ ssh_ca_backup_dir }}/host-cert.unverified"
+        owner: "{{ ssh_ca_owner }}"
+        group: "{{ ssh_ca_group }}"
+        mode: "0600"
+      when: ssh_ca_cert_install is changed
 
     - name: Remember that sshd must re-read it
       ansible.builtin.set_fact:

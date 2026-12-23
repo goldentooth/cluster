@@ -40,6 +40,19 @@ ssh_ca_lockdown: false
 # Paths on the node
 ssh_ca_step_bin: /usr/local/bin/step
 ssh_ca_step_version: "0.31.0"
+# sha256 of the step tarballs, pinned here (from github.com/smallstep/cli/releases/tag/v0.31.0 checksums.txt, which
+# agrees with the release asset digests of the GitHub API and with a download made when this was written).
+# The role checks the download against this AND against the release's checksums.txt, so what runs as root on a node
+# is what was reviewed in this commit (trust-on-this-commit), not whatever the release host serves later
+# (trust-on-download). A new ssh_ca_step_version needs its own entry here; the role fails without one.
+ssh_ca_step_sha256:
+  "0.31.0":
+    amd64: a7e13726efa8782f3d5459174dacf602ab3514b9431f2d42a6a75950b7685e5f
+    arm64: 9937964c7d47de47a511cd775bd07101b8ee9854db210abd402c69093f0a6fd4
+ssh_ca_step_base_url: "https://github.com/smallstep/cli/releases/download/v{{ ssh_ca_step_version }}"
+# Owner of the files the role writes on the node (the tests run unprivileged and set their own user).
+ssh_ca_owner: root
+ssh_ca_group: root
 ssh_ca_root_cert_path: /etc/step/root_ca.crt
 ssh_ca_user_ca_path: /etc/ssh/ssh_user_ca.pub
 ssh_ca_principals_dir: /etc/ssh/auth_principals
@@ -47,10 +60,12 @@ ssh_ca_host_key_path: /etc/ssh/ssh_host_ed25519_key
 ssh_ca_host_cert_path: /etc/ssh/ssh_host_ed25519_key-cert.pub
 ssh_ca_dropin_path: /etc/ssh/sshd_config.d/10-ssh-ca.conf
 ssh_ca_backup_dir: /var/backups/ssh-ca
+ssh_ca_revert_script_path: /usr/local/sbin/ssh-ca-revert.sh
+ssh_ca_privsep_dir: /run/sshd
 
 # Host certificate: reissued by the controller when none is valid with more than a third of its life left.
 ssh_ca_host_cert_renew_when: "66%"      # needs-renewal: due after 66% of the life = under a third left
-ssh_ca_renew_alarm_below: 120h          # a failed renewal pings the phone below this (30-day certs)
+ssh_ca_renew_alarm_below: 120h          # a failed renewal pings the phone below this: 5 days left of a 30-day certificate
 
 # Phone notice from the renewal script; empty = none (the script also needs ssh_ca_notify_script to be executable).
 ssh_ca_notify_script: ""
@@ -76,4 +91,8 @@ ssh_ca_plain_keys_to_remove: []
 ssh_ca_removal_target: "{{ ssh_ca_authorized_keys_path }}"   # the tests point this at a file in /tmp
 ssh_ca_proof_ledger: ""                 # controller path, JSON written by prove-nodes
 ssh_ca_proof_max_age_days: 7
-ssh_ca_proof_groups: [pi5, pi4, k3s]    # every host of these groups must be proven, whatever --limit says
+# The hosts that must be proven are ALWAYS every host of the inventory groups pi5, pi4 and k3s (not configurable, and
+# --limit cannot narrow it); the play's own hosts must be a subset of them.
+# Operator attestation, no default true: "the controller's own ssh to the nodes already uses a certificate
+# (otherwise removing the plain key cuts Ansible off)". The role cannot see how the controller connects.
+ssh_ca_remove_confirm_controller_cert: false

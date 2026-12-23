@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).with_name("gt-k3s-teardown.sh")
+SCRIPT = Path(os.environ.get("GT_SCRIPT") or Path(__file__).with_name("gt-k3s-teardown.sh"))
 
 SHIMS = {
     "systemctl": '''
@@ -29,6 +29,9 @@ exit 0''',
     "umount": '''
 echo "umount $*" >> "$LOG"
 [ -n "${STICKY:-}" ] && exit 0
+if [ -n "${STACKED:-}" ]; then  # a stacked mount: one umount peels one layer
+  sed -i "0,\\#^[^ ]* $1 #{\\#^[^ ]* $1 #d}" "$ROOT/proc/self/mounts"; exit 0
+fi
 sed -i "\\#^[^ ]* $1 #d" "$ROOT/proc/self/mounts"; exit 0''',
     "kill": 'echo "kill $*" >> "$LOG"',
     "ps": '''
@@ -184,7 +187,9 @@ def test_agent_wipe_needs_no_member_flag(node):
 @pytest.mark.parametrize("bad", [
     "/", "/var", "/var/lib", "/var/lib/longhorn", "/opt/local-path-provisioner",
     "/opt/local-path-provisioner/k3s", "relative/dir/here", "/var/lib/rancher/../longhorn/x",
-    "/etc/rancher/k3s", "/var/lib/rancher/k3s/", "/usr/local/k3s"])
+    "/etc/rancher/k3s", "/var/lib/rancher/k3s/", "/usr/local/k3s",
+    "/var/lib/./longhorn", "/var/lib/longhorn/object_store", "/var/lib/longhorn/k3s/../replicas",
+    "/var/lib//longhorn/k3s", "/var/lib/longhorn/k3s/."])
 def test_dangerous_data_dir_refused(node, bad):
     server(node)
     r = node.run("uninstall", "--yes-node", "node1", "--i-removed-the-member", env={"K3S_DATA_DIR": bad})
@@ -240,8 +245,7 @@ def test_kill_skips_restore_on_empty_dump(node):
 
 
 # ---- uninstall --------------------------------------------------------------------------------
-LISTED = ["etc/rancher/k3s", "etc/rancher/node", "var/lib/rancher/k3s", "var/lib/kubelet", "var/lib/cni",
-          "etc/systemd/system/k3s.service"]
+LISTED = ["etc/rancher/k3s", "etc/rancher/node", "var/lib/rancher/k3s", "etc/systemd/system/k3s.service"]
 
 
 def test_uninstall_removes_only_listed(node):
@@ -249,6 +253,7 @@ def test_uninstall_removes_only_listed(node):
     before = node.tree()
     r = node.run("uninstall", "--yes-node", "node1", "--i-removed-the-member")
     assert r.returncode == 0, r.stderr
+    assert (node.root / "var/lib/kubelet/pods/p").exists() and (node.root / "var/lib/cni/x").exists()
     after = node.tree()
     gone = set(before) - set(after)
     assert all(any(g == L or g.startswith(L + "/") for L in LISTED) for g in gone), gone
@@ -416,3 +421,127 @@ def test_cilium_cleanup_ignores_cluster_init_and_checks_hostname(node):
     node.f("/etc/rancher/k3s/config.yaml", "cluster-init: true\n")
     assert node.run("cilium-cleanup", "--yes-node", "node1").returncode == 0
     assert node.run("cilium-cleanup", "--yes-node", "other").returncode == 2
+
+
+# ---- review fixes -----------------------------------------------------------------------------
+def test_allowlist_env_override_and_default(node):
+    node.f("/etc/systemd/system/k3s-agent.service")
+    node.f("/var/lib/foo/bar/k3s/x")
+    r = node.run("uninstall", "--yes-node", "node1", env={"K3S_DATA_DIR": "/var/lib/foo/bar/k3s"})
+    assert r.returncode == 2 and "not one of" in r.stderr
+    r = node.run("uninstall", "--yes-node", "node1", env={"K3S_DATA_DIR": "/var/lib/foo/bar/k3s",
+                                                           "GT_DATA_DIR_ALLOW": "/var/lib/foo/bar/k3s"})
+    assert r.returncode == 0, r.stderr
+    assert not (node.root / "var/lib/foo/bar/k3s").exists()
+
+
+def test_symlinked_data_dir_refused(node):
+    node.f("/var/lib/longhorn/replicas/data", "precious")
+    (node.root / "var/lib/rancher").mkdir(parents=True)
+    os.symlink(node.root / "var/lib/longhorn", node.root / "var/lib/rancher/k3s")
+    r = node.run("uninstall", "--yes-node", "node1")
+    assert r.returncode == 2 and "symlink" in r.stderr
+    assert (node.root / "var/lib/longhorn/replicas/data").read_text() == "precious"
+
+
+def test_stacked_mount_unmounted_until_gone(node):
+    node.f("/etc/systemd/system/k3s-agent.service")
+    node.f("/var/lib/rancher/k3s/agent/x")
+    node.mounts("tmpfs /var/lib/rancher/k3s/data/m tmpfs rw 0 0", "tmpfs /var/lib/rancher/k3s/data/m tmpfs rw 0 0")
+    r = node.run("uninstall", "--yes-node", "node1", env={"STACKED": "1"})
+    assert r.returncode == 0, r.stderr
+    assert [c for c in node.calls() if c.startswith("umount")].count("umount /var/lib/rancher/k3s/data/m") >= 2
+    assert not (node.root / "var/lib/rancher/k3s").exists()
+
+
+def test_data_dir_itself_a_mount_point_refused(node):
+    node.f("/var/lib/longhorn/k3s/agent/x")
+    node.mounts("/dev/nvme /var/lib/longhorn/k3s ext4 rw 0 0")
+    r = node.run("uninstall", "--yes-node", "node1", env={"K3S_DATA_DIR": "/var/lib/longhorn/k3s"})
+    assert r.returncode == 2 and "mount point" in r.stderr
+    assert (node.root / "var/lib/longhorn/k3s/agent/x").exists()
+
+
+def test_kill_stops_if_mount_stays(node):
+    node.f("/run/k3s/containerd/x/f")
+    node.mounts("tmpfs /run/k3s/containerd/x tmpfs rw 0 0")
+    r = node.run("kill", "--yes-node", "node1", env={"STICKY": "1"})
+    assert r.returncode == 2 and "still mounted" in r.stderr
+    assert (node.root / "run/k3s/containerd/x/f").exists()
+
+
+def test_local_storage_guard(node):
+    server(node)
+    node.f("/var/lib/rancher/k3s/storage/pvc-abc_default_data/db", "customer")
+    r = node.run("uninstall", "--yes-node", "node1", "--i-removed-the-member")
+    assert r.returncode == 2 and "pvc-abc_default_data" in r.stderr and "customer" not in r.stderr
+    assert node.calls() == []
+    assert (node.root / "var/lib/rancher/k3s/storage/pvc-abc_default_data/db").exists()
+    r = node.run("uninstall", "--yes-node", "node1", "--i-removed-the-member", "--wipe-local-storage")
+    assert r.returncode == 0, r.stderr
+    assert not (node.root / "var/lib/rancher/k3s").exists()
+
+
+def test_empty_storage_dir_is_fine(node):
+    server(node)
+    node.d("/var/lib/rancher/k3s/storage")
+    assert node.run("uninstall", "--yes-node", "node1", "--i-removed-the-member").returncode == 0
+
+
+def test_wipe_kubelet_flag(node):
+    server(node)
+    node.mounts("tmpfs /var/lib/kubelet/pods/p/vol tmpfs rw 0 0")
+    r = node.run("uninstall", "--yes-node", "node1", "--i-removed-the-member", "--wipe-kubelet")
+    assert r.returncode == 0, r.stderr
+    assert not (node.root / "var/lib/kubelet").exists() and not (node.root / "var/lib/cni").exists()
+    intact(node)
+
+
+def test_check_kubelet_cni_are_info_only(node):
+    node.f("/var/lib/kubelet/pods/p")
+    node.f("/var/lib/cni/x")
+    r = node.run("check")
+    assert r.returncode == 0
+    assert "info: /var/lib/kubelet" in r.stdout and "info: /var/lib/cni" in r.stdout
+
+
+def test_config_data_dir_mismatch_refused(node):
+    node.f("/etc/rancher/k3s/config.yaml", "data-dir: /var/lib/longhorn/k3s\n")
+    node.f("/var/lib/rancher/k3s/agent/x")
+    r = node.run("uninstall", "--yes-node", "node1", env={"K3S_DATA_DIR": "/var/lib/rancher/k3s"})
+    assert r.returncode == 2 and "differs" in r.stderr
+    assert (node.root / "var/lib/rancher/k3s/agent/x").exists()
+    assert node.calls() == []
+
+
+def test_config_data_dir_match_ok(node):
+    node.f("/etc/rancher/k3s/config.yaml", "data-dir: /var/lib/longhorn/k3s\n")
+    node.f("/var/lib/longhorn/k3s/agent/x")
+    assert node.run("uninstall", "--yes-node", "node1", env={"K3S_DATA_DIR": "/var/lib/longhorn/k3s"}).returncode == 0
+
+
+@pytest.mark.parametrize("proc", ["300 /opt/cni/containerd-shim-runc-v2 -namespace k8s.io",
+                                  "301 cilium-agent --config-dir=/tmp/cilium/config-map"])
+def test_cilium_cleanup_refuses_with_processes(node, proc):
+    node.f("/etc/cni/net.d/05-cilium.conflist")
+    node.st("ps_args", proc + "\n")
+    r = node.run("cilium-cleanup", "--yes-node", "node1")
+    assert r.returncode == 2 and "reboot" in r.stderr
+    assert (node.root / "etc/cni/net.d/05-cilium.conflist").exists()
+    assert not any(c.startswith(("ip link delete", "iptables-restore", "umount")) for c in node.calls())
+
+
+@pytest.mark.parametrize("state", ["activating", "deactivating"])
+def test_busy_states_count_as_active(node, state):
+    node.st("active_kubelet", state + "\n")
+    r = node.run("cilium-cleanup", "--yes-node", "node1")
+    assert r.returncode == 2 and "kubelet" in r.stderr
+    c = node.run("check")
+    assert c.returncode == 1 and "unit kubelet is active" in c.stdout
+
+
+def test_member_hint_uses_loopback_metrics(node):
+    server(node)
+    r = node.run("uninstall", "--yes-node", "node1")
+    assert "127.0.0.1:2381/metrics | grep etcd_server_is_learner" in r.stderr
+    assert "2381/health" not in r.stderr

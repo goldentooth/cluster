@@ -28,8 +28,8 @@
           - teardown_mode | default('check') == 'check' or (teardown_confirm | default('')) == target
           - (teardown_flags | default([])) is sequence
           - (teardown_flags | default([])) is not string
-          - (teardown_flags | default([])) | difference(['--i-removed-the-member', '--remove-binary', '--allow-cluster-init-host']) | length == 0
-        fail_msg: "teardown_mode needs -e teardown_confirm=<target>; flags only --i-removed-the-member --remove-binary --allow-cluster-init-host"
+          - (teardown_flags | default([])) | difference(['--i-removed-the-member', '--remove-binary', '--allow-cluster-init-host', '--wipe-kubelet', '--wipe-local-storage']) | length == 0
+        fail_msg: "teardown_mode needs -e teardown_confirm=<target>; flags only --i-removed-the-member --remove-binary --allow-cluster-init-host --wipe-kubelet --wipe-local-storage"
         quiet: true
 
 - name: Teardown

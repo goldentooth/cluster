@@ -8,11 +8,13 @@
 #   uninstall        kill + remove data dir, config, token, node password, unit files
 #   cilium-cleanup   remove old Cilium leftovers (Pi 5s that ran the old cluster)
 # Flags: --yes-node HOST (required except for check; must equal `hostname -s`),
-#        --allow-cluster-init-host, --i-removed-the-member, --remove-binary
+#        --allow-cluster-init-host, --i-removed-the-member, --remove-binary,
+#        --wipe-kubelet (uninstall also removes /var/lib/kubelet and /var/lib/cni),
+#        --wipe-local-storage (uninstall also removes <data dir>/storage, the local-path volumes)
 #
 # TOUCHES ONLY: the unit files k3s.service / k3s-agent.service, /etc/rancher/k3s, /etc/rancher/node,
-# K3S_DATA_DIR (default /var/lib/rancher/k3s, or data-dir from config.yaml), /var/lib/kubelet,
-# /var/lib/cni, /run/k3s, /run/netns/cni-*, links flannel.1 cni0 flannel-v6.1 kube-ipvs0 (+ their
+# K3S_DATA_DIR (only /var/lib/rancher/k3s or /var/lib/longhorn/k3s, exactly; must agree with data-dir in
+# config.yaml), /var/lib/kubelet and /var/lib/cni (uninstall: only with --wipe-kubelet), /run/k3s, /run/netns/cni-*, links flannel.1 cni0 flannel-v6.1 kube-ipvs0 (+ their
 # cni0 ports), iptables rules naming KUBE- CNI- cali: flannel (and, in cilium-cleanup only: cilium),
 # /etc/cni/net.d/*cilium*, cilium_* links, /sys/fs/bpf/tc, /sys/fs/bpf/cilium, the cgroup2 mount at
 # /run/cilium/cgroupv2, and with --remove-binary /usr/local/bin/{k3s,kubectl,crictl,ctr}.
@@ -38,6 +40,7 @@ KILL=${KILL:-kill}
 PS=${PS:-ps}
 SS=${SS:-ss}
 HOSTNAME_BIN=${HOSTNAME_BIN:-hostname}
+GT_DATA_DIR_ALLOW=${GT_DATA_DIR_ALLOW:-/var/lib/rancher/k3s /var/lib/longhorn/k3s}
 
 CONFIG="$ROOT/etc/rancher/k3s/config.yaml"
 MOUNTS="$ROOT/proc/self/mounts"
@@ -49,40 +52,48 @@ say() { printf '%s\n' "$*"; }
 # ---- arguments ---------------------------------------------------------------------------------
 [ $# -ge 1 ] || die "usage: $0 check|kill|uninstall|cilium-cleanup [--yes-node HOST] [flags]"
 MODE=$1; shift
-YES_NODE=; ALLOW_INIT=0; REMOVED_MEMBER=0; REMOVE_BIN=0
+YES_NODE=; ALLOW_INIT=0; REMOVED_MEMBER=0; REMOVE_BIN=0; WIPE_KUBELET=0; WIPE_STORAGE=0
 while [ $# -gt 0 ]; do
   case $1 in
     --yes-node) [ $# -ge 2 ] || die "--yes-node needs a hostname"; YES_NODE=$2; shift ;;
     --allow-cluster-init-host) ALLOW_INIT=1 ;;
     --i-removed-the-member) REMOVED_MEMBER=1 ;;
     --remove-binary) REMOVE_BIN=1 ;;
+    --wipe-kubelet) WIPE_KUBELET=1 ;;
+    --wipe-local-storage) WIPE_STORAGE=1 ;;
     *) die "unknown argument: $1" ;;
   esac
   shift
 done
 case $MODE in check|kill|uninstall|cilium-cleanup) ;; *) die "unknown mode: $MODE" ;; esac
 
-# data dir: env, else data-dir from config.yaml, else the default
+# data dir: env, else data-dir from config.yaml, else the default; env and config must agree
+CFG_DIR=$(sed -n 's/^data-dir:[[:space:]]*//p' "$CONFIG" 2>/dev/null | head -n 1 | tr -d '"'"'"' ')
 if [ -z "${K3S_DATA_DIR:-}" ]; then
-  K3S_DATA_DIR=$(sed -n 's/^data-dir:[[:space:]]*//p' "$CONFIG" 2>/dev/null | head -n 1 | tr -d '"'"'"' ')
-  K3S_DATA_DIR=${K3S_DATA_DIR:-/var/lib/rancher/k3s}
+  K3S_DATA_DIR=${CFG_DIR:-/var/lib/rancher/k3s}
 fi
 DATA="$ROOT$K3S_DATA_DIR"
 
 # ---- helpers ------------------------------------------------------------------------------------
-# Refuse a data dir that could swallow something else. Pure string tests, before anything is touched.
+# Refuse any data dir but the allowlisted exact paths. Pure string tests first, then symlinks; all
+# before anything is touched.
 check_data_dir() {
   case $K3S_DATA_DIR in /*) ;; *) die "K3S_DATA_DIR must be absolute: $K3S_DATA_DIR" ;; esac
-  case $K3S_DATA_DIR in *..*|*//*|*/) die "K3S_DATA_DIR must be normalised: $K3S_DATA_DIR" ;; esac
   case $K3S_DATA_DIR in
-    /usr/*|/bin/*|/sbin/*|/lib/*|/boot/*|/etc/*|/proc/*|/sys/*|/dev/*|/home/*|/root/*) die "refusing system data dir $K3S_DATA_DIR" ;;
+    */./*|*/.|*/../*|*/..|*//*|*/) die "K3S_DATA_DIR must be normalised (no . .. // or trailing /): $K3S_DATA_DIR" ;;
   esac
-  _slashes=$(printf '%s' "$K3S_DATA_DIR" | tr -cd / | wc -c)
-  [ "$_slashes" -ge 3 ] || die "refusing shallow data dir $K3S_DATA_DIR"
-  for _p in /var/lib/longhorn /opt/local-path-provisioner; do
-    case "$_p/" in "$K3S_DATA_DIR"/*) die "data dir $K3S_DATA_DIR is or contains $_p" ;; esac
-    case $_p in /var/lib/longhorn) : ;; *) case "$K3S_DATA_DIR/" in "$_p"/*) die "data dir $K3S_DATA_DIR is inside $_p" ;; esac ;; esac
-  done
+  _ok=0
+  for _a in $GT_DATA_DIR_ALLOW; do [ "$K3S_DATA_DIR" = "$_a" ] && _ok=1; done
+  [ "$_ok" = 1 ] || die "K3S_DATA_DIR $K3S_DATA_DIR is not one of: $GT_DATA_DIR_ALLOW"
+  if [ -n "$CFG_DIR" ] && [ "$CFG_DIR" != "$K3S_DATA_DIR" ]; then
+    die "data-dir in $CONFIG ($CFG_DIR) differs from K3S_DATA_DIR ($K3S_DATA_DIR)"
+  fi
+  if command -v realpath >/dev/null 2>&1; then
+    _want=$(realpath -m "${ROOT:-/}")
+    [ "$_want" = / ] && _want=
+    _got=$(realpath -m "$DATA")
+    [ "$_got" = "$_want$K3S_DATA_DIR" ] || die "$K3S_DATA_DIR resolves elsewhere through a symlink ($_got)"
+  fi
 }
 
 # mount points at or under PREFIX (a path ending in / matches only below), deepest first
@@ -91,12 +102,22 @@ mounts_under() {
   awk -v p="$1" '$2 == p || index($2, p) == 1 { print $2 }' "$MOUNTS" | sort -r
 }
 
-# [killall] do_unmount_and_remove: unmount, then remove the (now empty) mount point
+# [killall] do_unmount_and_remove: unmount (repeatedly, bounded: a mount point can be stacked or listed
+# twice), re-read the mount table, and only if nothing is left under PREFIX remove the mount points.
+# Never rm -rf through a mount: if anything stays mounted the whole script stops.
 do_unmount_and_remove() {
-  mounts_under "$1" | while IFS= read -r _m; do
-    say "unmount $_m"
-    "$UMOUNT" "$_m" && rm -rf "${ROOT:?}$_m"
+  _list=$(mounts_under "$1")
+  [ -n "$_list" ] || return 0
+  _n=0
+  while [ -n "$(mounts_under "$1")" ] && [ "$_n" -lt 10 ]; do
+    mounts_under "$1" | while IFS= read -r _m; do
+      say "unmount $_m"
+      "$UMOUNT" "$_m"
+    done
+    _n=$((_n + 1))
   done
+  [ -z "$(mounts_under "$1")" ] || die "still mounted under $1, removing nothing"
+  printf '%s\n' "$_list" | sort -u | while IFS= read -r _m; do rm -rf "${ROOT:?}$_m"; done
 }
 
 # [killall] getshims: pids of containerd shims that belong to this data dir
@@ -156,20 +177,20 @@ do_kill() {
   # [killall] delete the CNI network namespaces
   "$IP" netns show 2>/dev/null | awk '/cni-/ { print $1 }' | while read -r _ns; do "$IP" netns delete "$_ns"; done
   remove_interfaces
-  rm -rf "${ROOT:?}/var/lib/cni"
+  [ "${KEEP_CNI:-0}" = 1 ] || rm -rf "${ROOT:?}/var/lib/cni"
   filter_rules "$IPTABLES_SAVE" "$IPTABLES_RESTORE" 'KUBE-|CNI-|cali:|flannel'
   filter_rules "$IP6TABLES_SAVE" "$IP6TABLES_RESTORE" 'KUBE-|CNI-|cali:|flannel'
   return 0
 }
 
 do_uninstall() {
+  [ "$WIPE_KUBELET" = 1 ] && KEEP_CNI=0 || KEEP_CNI=1
   do_kill
-  # Whatever still sits on the paths we are about to rm -rf would be deleted THROUGH the mount.
+  # The data dir itself must not be a mount point, and nothing may stay mounted below it (or below
+  # /var/lib/kubelet when that is to go): do_unmount_and_remove stops the script otherwise.
+  if mounts_under "$K3S_DATA_DIR" | grep -qFx -- "$K3S_DATA_DIR"; then die "$K3S_DATA_DIR is itself a mount point"; fi
   do_unmount_and_remove "$K3S_DATA_DIR/"
-  do_unmount_and_remove /var/lib/kubelet/
-  for _p in "$K3S_DATA_DIR/" /var/lib/kubelet/; do
-    [ -z "$(mounts_under "$_p")" ] || die "still mounted under $_p, not removing anything further"
-  done
+  [ "$WIPE_KUBELET" = 1 ] && do_unmount_and_remove /var/lib/kubelet/
   # [uninstall] disable and remove the units
   for _u in $UNITS; do
     if [ -e "$ROOT/etc/systemd/system/$_u.service" ]; then
@@ -179,8 +200,9 @@ do_uninstall() {
     fi
   done
   "$SYSTEMCTL" daemon-reload
-  # [uninstall] config, token, node password, kubelet, data dir
-  rm -rf "${ROOT:?}/etc/rancher/k3s" "${ROOT:?}/etc/rancher/node" "${ROOT:?}/var/lib/kubelet" "${DATA:?}"
+  # [uninstall] config, token, node password, data dir (rm -rf only after the mount re-check above)
+  rm -rf "${ROOT:?}/etc/rancher/k3s" "${ROOT:?}/etc/rancher/node" "${DATA:?}"
+  if [ "$WIPE_KUBELET" = 1 ]; then rm -rf "${ROOT:?}/var/lib/kubelet" "${ROOT:?}/var/lib/cni"; fi
   if [ "$REMOVE_BIN" = 1 ]; then
     for _b in kubectl crictl ctr; do
       [ -L "$ROOT/usr/local/bin/$_b" ] && rm -f "${ROOT:?}/usr/local/bin/$_b"
@@ -190,12 +212,21 @@ do_uninstall() {
   return 0
 }
 
+# active, or on its way in or out: treat as running
+unit_busy() {
+  case $("$SYSTEMCTL" is-active "$1" 2>/dev/null) in active|activating|deactivating|reloading) return 0 ;; esac
+  return 1
+}
+
 cilium_mounts() { mounts_under /run/cilium/cgroupv2; }
 
 do_cilium_cleanup() {
   for _s in kubelet containerd; do
-    [ "$("$SYSTEMCTL" is-active "$_s" 2>/dev/null)" = active ] && die "$_s is still active; stop and disable it first"
+    unit_busy "$_s" && die "$_s is still active (or changing state); stop and disable it first"
   done
+  # Old shims or Cilium processes still running: deleting links and BPF under them is not safe.
+  _left=$("$PS" -e -o pid= -o args= 2>/dev/null | awk '/[c]ontainerd-shim/ || /[c]ilium/ { print }')
+  [ -z "$_left" ] || die "containerd-shim or cilium processes still running; reboot the node instead (the primary path), then rerun check"
   # cilium-cni config, so nothing picks Cilium up again
   for _f in "$ROOT"/etc/cni/net.d/*cilium*; do [ -e "$_f" ] && { say "remove $_f"; rm -f "$_f"; }; done
   # links: deleting one end of the cilium_host/cilium_net veth pair removes both (second delete may fail)
@@ -217,13 +248,19 @@ found() { say "PRESENT: $*"; REMAIN=$((REMAIN + 1)); }
 do_check() {
   for _u in $UNITS; do
     [ -e "$ROOT/etc/systemd/system/$_u.service" ] && found "unit file $_u.service"
-    [ "$("$SYSTEMCTL" is-active "$_u" 2>/dev/null)" = active ] && found "unit $_u is active"
+    unit_busy "$_u" && found "unit $_u is active"
   done
-  for _p in "$K3S_DATA_DIR" /etc/rancher/node /etc/rancher/k3s /var/lib/kubelet /var/lib/cni; do
+  for _s in kubelet containerd; do
+    unit_busy "$_s" && found "unit $_s is active"
+  done
+  for _p in "$K3S_DATA_DIR" /etc/rancher/node /etc/rancher/k3s; do
     [ -e "$ROOT$_p" ] && found "path $_p"
   done
+  for _p in /var/lib/kubelet /var/lib/cni; do
+    [ -e "$ROOT$_p" ] && say "info: $_p exists (kept unless uninstall --wipe-kubelet; not counted)"
+  done
   [ -e "$DATA/agent/pod-manifests/kube-vip.yaml" ] && found "kube-vip static pod manifest $K3S_DATA_DIR/agent/pod-manifests/kube-vip.yaml"
-  _procs=$("$PS" -e -o pid= -o args= 2>/dev/null | awk '/[c]ontainerd-shim/ || /\/usr\/local\/bin\/[k]3s/ { print }')
+  _procs=$("$PS" -e -o pid= -o args= 2>/dev/null | awk '/[c]ontainerd-shim/ || /[c]ilium/ || /\/usr\/local\/bin\/[k]3s/ { print }')
   [ -z "$_procs" ] || found "processes: $(printf '%s' "$_procs" | tr '\n' ';')"
   _links=$("$IP" -br link 2>/dev/null | awk '{ n = $1; sub(/@.*/, "", n) } n == "flannel.1" || n == "cni0" || n ~ /^cilium_/ { printf "%s ", n }')
   [ -z "$_links" ] || found "interfaces: $_links"
@@ -243,7 +280,7 @@ if [ "$MODE" = check ]; then do_check; exit $?; fi
 [ -n "$YES_NODE" ] || die "$MODE needs --yes-node <hostname>"
 _me=$("$HOSTNAME_BIN" -s)
 [ "$YES_NODE" = "$_me" ] || die "--yes-node $YES_NODE does not match this host ($_me)"
-check_data_dir
+if [ "$MODE" != cilium-cleanup ]; then check_data_dir; fi
 
 if [ "$MODE" != cilium-cleanup ] && [ -f "$CONFIG" ] && grep -Eq '^cluster-init:[[:space:]]*"?true' "$CONFIG" \
   && [ "$ALLOW_INIT" != 1 ]; then
@@ -259,10 +296,18 @@ one to 3). From another server, first run, and expect all of the following:
   kubectl delete node $_me                                   # removes the etcd member too
   kubectl get node $_me                                      # NotFound
   kubectl get nodes -l node-role.kubernetes.io/etcd=true     # at least 3 Ready servers, not $_me
-  curl -s http://<each remaining server>:2381/health         # {"health":"true"} on each
+and on each remaining server (the etcd metrics listener is loopback-only):
+  curl -s 127.0.0.1:2381/metrics | grep etcd_server_is_learner   # 0 = voter, on every remaining server
 Then rerun with --i-removed-the-member.
 MSG
   exit 2
+fi
+
+if [ "$MODE" = uninstall ] && [ "$WIPE_STORAGE" != 1 ] && [ -d "$DATA/storage" ] \
+  && [ -n "$(ls -A "$DATA/storage" 2>/dev/null)" ]; then
+  say "gt-k3s-teardown: $K3S_DATA_DIR/storage holds local-path volumes (names only):" >&2
+  ls -A "$DATA/storage" >&2
+  die "refusing to delete them; copy or drain them first, then pass --wipe-local-storage"
 fi
 
 case $MODE in

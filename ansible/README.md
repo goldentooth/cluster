@@ -31,3 +31,40 @@ Each live run still needs a change record first (small-council `infra/changes`).
   - Tests: `python -m pytest ansible/roles/sd_flasher/files`.
 - **netboot** (manderly primary, oakheart backup): Pi 4 netboot as host services, outside Kubernetes. `gt-netboot-tftp` (dnsmasq, TFTP only, bound to the VIP 10.4.0.7, `tftp-secure` with the tree owned by nobody), `gt-netboot-http` (the card image on :8792), and `gt-netboot-vip`, which floats the VIP: the primary holds it while both services are up; the backup takes it after 3 missed checks of the primary's image server (gratuitous ARP), and gives it back. Not VRRP: Cilium's host BPF drops IP protocol 112 on these nodes. The tree is built from the station's current Pi 4 card (`gt-netboot-build`): its firmware, kernel and DTBs, plus an installer initramfs (static busybox, the two SD modules) that writes the card image to the SD card, verifies it, and reboots into it; it says hello to lefford at each step, retries every 10 min if there is no card or no server, and halts (no loop) if the card already holds the image yet failed to boot. Failover tested Dec 22: 8 s to move, 3 s back.
   - A Pi 4 reaches it once its EEPROM points here: the station image `pi4-eeprom-gt-netboot` (BOOT_ORDER 0xf21, TFTP_IP 10.4.0.7, TFTP_PREFIX_STR pi4/). The old in-cluster netboot (10.4.0.8) is untouched; Pis still pointing there keep using it.
+- **ssh_ca** (attended; never in a plain `site.yml` run): SSH certificates from the SSH-only step-ca on lefford (small-council `infra/ssh-ca/agents/README.md`). Per node: a read-only preflight, the pinned `step` CLI (0.31.0, checksum-verified), the CA root (pinned by fingerprint), the user CA key, `/etc/ssh/auth_principals/nathan` (only the principals whose `nodes` include the host's group), a host certificate (`<host>.goldentooth.net` and the address; no bare name) signed on the controller, a daily sshpop renewal timer, and an **additive** sshd drop-in (`10-ssh-ca.conf`: `TrustedUserCAKeys`, `AuthorizedPrincipalsFile`, `HostCertificate`, `LogLevel VERBOSE`, `ExposeAuthInfo yes`). Plain-key logins keep working; nothing here removes a key unless the proof gate below passes.
+
+## SSH certificates (role ssh_ca)
+
+The play "SSH certificates (attended; never in the default run)" carries the tags `ssh_ca, never`, so `ansible-playbook site.yml` skips it. It needs the `step` CLI on the controller (lefford has it) and the `ansible.posix` collection for the break-glass and removal tasks (`ansible-galaxy collection install -r requirements.yml`; nothing else in `site.yml` needs it).
+
+Required variables have **no default** and the role fails when one is unset: `ssh_ca_url`, `ssh_ca_root_fingerprint`, `ssh_ca_user_ca_pubkey` (the key line itself, not a path), `ssh_ca_hosts_jwk_path` (a file on the controller: the `ssh-hosts` provisioner's private JWK, never in git). Give them, and the optional ones, from the private file already used above, never from a repo:
+
+    # ~/.config/goldentooth/ansible-secrets.yml (additions)
+    ssh_ca_url: "https://<ca host>:9443"
+    ssh_ca_root_fingerprint: "<sha256 of the CA root>"
+    ssh_ca_user_ca_pubkey: "ecdsa-sha2-nistp256 AAAA... user-ca"
+    ssh_ca_hosts_jwk_path: "/path/outside/any/repo/ssh-hosts.key.json"
+    ssh_ca_host_ca_pubkey: "ecdsa-sha2-nistp256 AAAA... host-ca"     # lets the verification check the host certificate too
+    ssh_ca_verify_cert_path: "/path/to/a-fresh-agent-cert.pub"          # a fresh user certificate and its key, for the login check
+    ssh_ca_verify_key_path: "/path/to/its-key"
+    ssh_ca_breakglass_keys: ["verify-required sk-ssh-ed25519@openssh.com AAAA... yubikey A"]
+    ssh_ca_notify_script: "/usr/local/sbin/notify.sh"                   # optional; the role does not install it
+
+The principals live in `group_vars/all.yml` (`ssh_ca_principals_for_nathan`, mirroring `agents.yml`); `ssh_ca_enabled` is per group (`group_vars/pi5.yml`, `pi4.yml`, `k3s.yml`).
+
+First run, one host, look first:
+
+    cd ansible
+    ansible-playbook site.yml --tags ssh_ca --limit manderly --check -e @~/.config/goldentooth/ansible-secrets.yml
+    ansible-playbook site.yml --tags ssh_ca --limit manderly       -e @~/.config/goldentooth/ansible-secrets.yml
+
+The play runs one host at a time (`serial: 1`). Order on a host: preflight (refuses if the controller's address is outside `ssh_ca_allowed_sources`, if anyone but nathan logged in over ssh in the last 30 days, if there is no host ed25519 key, if nathan's `authorized_keys` is empty, or if the CA is unreachable from the node), install, break-glass keys, host certificate, then the guarded sshd change: back up the old drop-in, arm a 5-minute revert timer (`systemd-run`), write the drop-in, `sshd -t`, reload (never restart), log in from the controller with **only** a fresh certificate (`ssh_ca_verify_*`), and only then stop the timer. A failure puts the old drop-in back at once. If `ssh_ca_verify_cert_path` is unset the run says so loudly and leaves the timer armed (the change undoes itself in 5 minutes) unless `ssh_ca_unverified_keep=true`. `ssh_ca_lockdown: true` (default false) additionally writes `PasswordAuthentication no`, `KbdInteractiveAuthentication no`, `PermitRootLogin no` and `AllowUsers` from `ssh_ca_allowed_sources`; do not combine it with a first enrollment.
+
+**Removing the old plain key** is a separate, guarded step and never part of enrollment:
+
+    ansible-playbook site.yml --tags ssh_ca_remove_plain_keys -e ssh_ca_remove_plain_keys=true \
+      -e '{"ssh_ca_plain_keys_to_remove": ["ssh-ed25519 AAAA... old"]}' -e ssh_ca_proof_ledger=/path/to/ledger.json -e @~/.config/goldentooth/ansible-secrets.yml
+
+It refuses unless the proof ledger written by `prove-nodes` shows a certificate login newer than `ssh_ca_proof_max_age_days` (7) for **every** host of `pi5:pi4:k3s` (taken from the whole inventory, so `--limit` cannot dodge it) and a `ca_down_drill` newer than that, and `ssh_ca_breakglass_keys` is non-empty. Only the listed keys are removed (`ansible.posix.authorized_key`, `exclusive: false`).
+
+Tests: `python3 -m pytest ansible/roles/ssh_ca/files` (needs pytest and pyyaml; ansible-playbook, ssh, sshd and ssh-keygen on PATH). They render the templates, run an unprivileged sshd (`-t`, `-T` and a real certificate-only login on a loopback port), exercise the renewal script's exit codes, the host-certificate issuing with a fake `step`, and the removal guard against fake ledgers, all under temp directories. Nothing has been run on a node.

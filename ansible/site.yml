@@ -14,3 +14,12 @@
   hosts: k3s
   serial: 1
   roles: [k3s]
+
+# Attended, and never in a plain `ansible-playbook site.yml` (the `never` tag). Read the ssh_ca section of
+# README.md first; start with `--tags ssh_ca --limit <one host> --check`.
+- name: SSH certificates (attended; never in the default run)
+  hosts: pi5:pi4:k3s
+  serial: 1
+  tags: [ssh_ca, never]
+  roles:
+    - {role: ssh_ca, when: ssh_ca_enabled | bool}

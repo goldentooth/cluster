@@ -1,0 +1,94 @@
+# Removal of the old plain keys. Nothing else in this role removes a key.
+#
+# ALL the checks below run, for ALL the hosts of the play, before the first key is removed: site.yml runs the role
+# with `serial: 1`, and a check that only ran for the host being processed would let the first hosts lose their plain
+# key before the last one fails. So the gate is a handful of run_once tasks that look at every play host through
+# delegation; a host that cannot be reached, or lacks a break-glass key, stops everything. Only then do the removal
+# tasks run, host by host.
+#
+# The gate: the proof ledger (infra/ssh-ca/agents/prove/prove-nodes) shows, for EVERY host of the inventory groups
+# pi5, pi4 and k3s (the play's hosts must be among them), a certificate login newer than ssh_ca_proof_max_age_days
+# with a numeric serial and an agent- principal, a CA-down drill newer than that which covered every one of those
+# hosts, and a ledger file that only the controller's user can write. Each node has a break-glass key actually in
+# its authorized_keys, and Ansible's own connection to each node was authenticated with a certificate (sshd's
+# ExposeAuthInfo shows it), besides the operator's attestation.
+# Nothing the gate decides on is stored in a variable that `-e` could override: the hosts to prove and the ledger's
+# verdict are computed inside the assert, and the per-node checks fail their own task.
+- name: Something to remove, a ledger to read, a way back in
+  ansible.builtin.assert:
+    that:
+      - ssh_ca_plain_keys_to_remove | length > 0
+      - ssh_ca_proof_ledger | length > 0
+      - ssh_ca_breakglass_keys | length > 0
+      - ssh_ca_plain_keys_to_remove | ssh_ca_keys_overlap(ssh_ca_breakglass_keys) | length == 0
+      - ssh_ca_remove_confirm_controller_cert | bool
+    fail_msg: >-
+      Removal needs ssh_ca_plain_keys_to_remove (non-empty), ssh_ca_proof_ledger (a path on the controller),
+      ssh_ca_breakglass_keys (non-empty: a way in must remain), no key in both lists, and
+      ssh_ca_remove_confirm_controller_cert=true: you attest that the controller's own ssh to the nodes already uses
+      a certificate (otherwise removing the plain key cuts Ansible off).
+    quiet: true
+  run_once: true
+
+- name: The ledger allows the removal (every host of pi5, pi4 and k3s, whatever --limit says)
+  ansible.builtin.assert:
+    that:
+      - >-
+        ssh_ca_proof_ledger | ssh_ca_ledger_gate_problems(
+          (groups.get('pi5', []) + groups.get('pi4', []) + groups.get('k3s', [])) | unique | sort,
+          ansible_play_hosts_all, ssh_ca_proof_max_age_days) | length == 0
+    fail_msg: >-
+      Plain keys are NOT removed.
+      {{ ssh_ca_proof_ledger | ssh_ca_ledger_gate_problems(
+           (groups.get('pi5', []) + groups.get('pi4', []) + groups.get('k3s', [])) | unique | sort,
+           ansible_play_hosts_all, ssh_ca_proof_max_age_days) | join('; ') }}.
+      Needed: a certificate login newer than {{ ssh_ca_proof_max_age_days }} days for every host of pi5, pi4 and k3s,
+      and a ca_down_drill newer than that covering all of them (prove-nodes).
+    quiet: true
+  run_once: true
+  any_errors_fatal: true
+
+# Through Ansible's own connection (delegate_to each play host, become: false, so the session is the one Ansible
+# logs in with): sshd puts the file describing how that session authenticated in $SSH_USER_AUTH (ExposeAuthInfo yes,
+# in the drop-in). A certificate login has a `publickey ...-cert-v01@openssh.com` line there.
+- name: Ansible's own connection to each node authenticated with a certificate (else Plain keys are NOT removed)
+  ansible.builtin.shell:
+    cmd: 'if [ -n "$SSH_USER_AUTH" ] && [ -r "$SSH_USER_AUTH" ]; then cat "$SSH_USER_AUTH"; fi'
+  delegate_to: "{{ item }}"
+  become: false
+  run_once: true
+  any_errors_fatal: true
+  loop: "{{ ansible_play_hosts_all }}"
+  loop_control:
+    label: "{{ item }}"
+  register: ssh_ca_gate_auth
+  changed_when: false
+  check_mode: false
+  failed_when: ssh_ca_gate_auth.stdout | default('') is not search('(?m)^publickey [^ ]*-cert-v01@openssh[.]com ')
+
+- name: A break-glass key is in each node's authorized_keys, usable from anywhere (else Plain keys are NOT removed)
+  ansible.builtin.slurp:
+    src: "{{ hostvars[item].ssh_ca_removal_target | default(ssh_ca_removal_target) }}"
+  delegate_to: "{{ item }}"
+  run_once: true
+  any_errors_fatal: true
+  loop: "{{ ansible_play_hosts_all }}"
+  loop_control:
+    label: "{{ item }}"
+  register: ssh_ca_gate_ak
+  check_mode: false
+  failed_when: >-
+    'content' not in ssh_ca_gate_ak
+    or (ssh_ca_breakglass_keys | ssh_ca_keys_present_in(ssh_ca_gate_ak.content | b64decode) | length == 0)
+
+- name: Remove the listed plain keys (never anything else)
+  ansible.posix.authorized_key:
+    user: "{{ ssh_ca_login_user }}"
+    path: "{{ ssh_ca_removal_target }}"
+    key: "{{ item }}"
+    state: absent
+    exclusive: false
+    manage_dir: false
+  loop: "{{ ssh_ca_plain_keys_to_remove }}"
+  loop_control:
+    label: "{{ item.split() | select('match', '^(ssh|sk|ecdsa)-') | first | default('key') }}"

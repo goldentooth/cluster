@@ -1,0 +1,102 @@
+# SSH certificates from the SSH-only step-ca (small-council infra/ssh-ca/agents/README.md). Attended: see ansible/README.md.
+#
+# REQUIRED, deliberately no default (the role fails when one is unset or empty):
+#   ssh_ca_url                  CA address, e.g. https://<ca host>:9443
+#   ssh_ca_root_fingerprint     sha256 of the CA's root certificate (64 hex)
+#   ssh_ca_user_ca_pubkey       the user CA public key line (content, not a path)
+#   ssh_ca_hosts_jwk_path       controller-side file: the ssh-hosts provisioner's private JWK (never in git)
+
+# Per group in group_vars (pi5.yml, pi4.yml, k3s.yml). A first run is one host: --limit manderly.
+ssh_ca_enabled: false
+
+ssh_ca_login_user: nathan
+ssh_ca_authorized_keys_path: "/home/{{ ssh_ca_login_user }}/.ssh/authorized_keys"
+ssh_ca_ssh_service: ssh
+ssh_ca_host_domain: goldentooth.net
+ssh_ca_hosts_provisioner: ssh-hosts
+# Optional: file with the JWK's password, on the controller.
+ssh_ca_hosts_jwk_password_file: ""
+
+# Principals nathan's account accepts: name -> {nodes: [inventory groups]}. Mirrors agents.yml (agents + humans);
+# set in group_vars/all.yml. Only the entries whose nodes include one of the host's groups are written.
+ssh_ca_principals_for_nathan: {}
+
+# Where a login may come from: the preflight checks the controller and the last 30 days of logins against it,
+# and ssh_ca_lockdown writes it as AllowUsers.
+ssh_ca_allowed_sources:
+  - 192.168.1.0/24
+  - 10.4.0.0/24
+  - 10.77.0.0/24
+  - 100.64.0.0/10
+  - fd7a:115c:a1e0::/48
+  - 127.0.0.1
+  - ::1
+  - fe80::/10
+
+# Additive by default. true also writes PasswordAuthentication no, KbdInteractiveAuthentication no,
+# PermitRootLogin no and AllowUsers (nathan from ssh_ca_allowed_sources). Never set it in the same run as a first enrollment.
+ssh_ca_lockdown: false
+
+# Paths on the node
+ssh_ca_step_bin: /usr/local/bin/step
+ssh_ca_step_version: "0.31.0"
+# sha256 of the step tarballs, pinned here (from github.com/smallstep/cli/releases/tag/v0.31.0 checksums.txt, which
+# agrees with the release asset digests of the GitHub API and with a download made when this was written).
+# The role checks the download against this AND against the release's checksums.txt, so what runs as root on a node
+# is what was reviewed in this commit (trust-on-this-commit), not whatever the release host serves later
+# (trust-on-download). A new ssh_ca_step_version needs its own entry here; the role fails without one.
+ssh_ca_step_sha256:
+  "0.31.0":
+    amd64: a7e13726efa8782f3d5459174dacf602ab3514b9431f2d42a6a75950b7685e5f
+    arm64: 9937964c7d47de47a511cd775bd07101b8ee9854db210abd402c69093f0a6fd4
+ssh_ca_step_base_url: "https://github.com/smallstep/cli/releases/download/v{{ ssh_ca_step_version }}"
+# Owner of the files the role writes on the node (the tests run unprivileged and set their own user).
+ssh_ca_owner: root
+ssh_ca_group: root
+ssh_ca_root_cert_path: /etc/step/root_ca.crt
+ssh_ca_user_ca_path: /etc/ssh/ssh_user_ca.pub
+ssh_ca_principals_dir: /etc/ssh/auth_principals
+ssh_ca_host_key_path: /etc/ssh/ssh_host_ed25519_key
+ssh_ca_host_cert_path: /etc/ssh/ssh_host_ed25519_key-cert.pub
+ssh_ca_dropin_path: /etc/ssh/sshd_config.d/10-ssh-ca.conf
+ssh_ca_backup_dir: /var/backups/ssh-ca
+ssh_ca_revert_script_path: /usr/local/sbin/ssh-ca-revert.sh
+ssh_ca_privsep_dir: /run/sshd
+
+# Host certificate: reissued by the controller when none is valid with more than a third of its life left.
+ssh_ca_host_cert_renew_when: "66%"      # needs-renewal: due after 66% of the life = under a third left
+ssh_ca_renew_alarm_below: 120h          # a failed renewal pings the phone below this: 5 days left of a 30-day certificate
+
+# Phone notice from the renewal script; empty = none (the script also needs ssh_ca_notify_script to be executable).
+ssh_ca_notify_script: ""
+
+# Lockout guard
+ssh_ca_revert_minutes: 5
+# Controller-side proof of the new way in: a fresh user certificate (and its key) the role logs in with, alone.
+# Empty = verification is skipped, loudly; the revert timer then stays armed (it undoes the change in 5 minutes)
+# unless ssh_ca_unverified_keep is true.
+ssh_ca_verify_cert_path: ""
+ssh_ca_verify_key_path: ""
+# Host CA public key line. Required for verification, and required whenever a host certificate already exists
+# (the role compares its signing CA with this key and reissues on a mismatch).
+ssh_ca_host_ca_pubkey: ""
+ssh_ca_unverified_keep: false
+ssh_ca_verify_port: 22
+# ssh_ca_verify_user (optional): the account the certificate logs in as; default ssh_ca_login_user.
+
+# Break-glass: public key lines added to nathan's authorized_keys. Never removes any other key. The removal gate
+# only counts a key that is in authorized_keys with the same type and blob and no options but verify-required:
+# a break-glass key must be usable from anywhere (no from=, command=, restrict, cert-authority, no-touch-required).
+ssh_ca_breakglass_keys: []
+
+# The old plain key. NOTHING removes it unless ssh_ca_remove_plain_keys is true AND the proof ledger passes.
+ssh_ca_remove_plain_keys: false
+ssh_ca_plain_keys_to_remove: []
+ssh_ca_removal_target: "{{ ssh_ca_authorized_keys_path }}"   # the tests point this at a file in /tmp
+ssh_ca_proof_ledger: ""                 # controller path, JSON written by prove-nodes
+ssh_ca_proof_max_age_days: 7             # above 0, at most 30; anything else refuses the removal
+# The hosts that must be proven are ALWAYS every host of the inventory groups pi5, pi4 and k3s (not configurable, and
+# --limit cannot narrow it); the play's own hosts must be a subset of them.
+# Operator attestation, no default true: "the controller's own ssh to the nodes already uses a certificate
+# (otherwise removing the plain key cuts Ansible off)". The role cannot see how the controller connects.
+ssh_ca_remove_confirm_controller_cert: false

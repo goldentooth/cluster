@@ -1,0 +1,4 @@
+# ansible role ssh_ca: the certificate principals accepted for {{ ssh_ca_login_user }} on {{ inventory_hostname }} (groups: {{ group_names | join(', ') }}).
+{% for p in ssh_ca_principals_for_nathan | ssh_ca_principals_for(group_names) %}
+{{ p }}
+{% endfor %}

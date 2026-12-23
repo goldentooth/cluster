@@ -1,0 +1,29 @@
+# Host certificate renewal through sshpop (adapted from infra/ssh-ca/lefford/ssh-host-cert-renew.*).
+- name: Renewal script
+  ansible.builtin.template:
+    src: ssh-host-cert-renew.sh.j2
+    dest: /usr/local/sbin/ssh-host-cert-renew.sh
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Renewal service and timer
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - ssh-host-cert-renew.service
+    - ssh-host-cert-renew.timer
+  notify: Ssh_ca daemon-reload
+
+- name: Pick up the units
+  ansible.builtin.meta: flush_handlers
+
+- name: Renewal timer
+  ansible.builtin.systemd:
+    name: ssh-host-cert-renew.timer
+    enabled: true
+    state: started

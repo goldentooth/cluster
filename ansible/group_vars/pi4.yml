@@ -3,3 +3,6 @@
 #   ssh-keygen -R <ip> -f ~/.ssh/known_hosts_goldentooth_pi4
 # (Later: host certificates from small-council's ssh-ca in the card image, so no file at all.)
 ansible_ssh_common_args: "-o UserKnownHostsFile=~/.ssh/known_hosts_goldentooth_pi4 -o StrictHostKeyChecking=accept-new"
+
+# role ssh_ca (see pi5.yml)
+ssh_ca_enabled: true

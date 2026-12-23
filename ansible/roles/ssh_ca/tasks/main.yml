@@ -1,0 +1,41 @@
+# SSH certificates on a node (role ssh_ca). Attended: the play carries the `never` tag (site.yml).
+#   ssh_ca_enroll             everything but the plain-key removal
+#   ssh_ca_remove_plain_keys  removes listed plain keys; only with ssh_ca_remove_plain_keys=true AND a passing proof ledger
+- name: Required variables
+  ansible.builtin.import_tasks: assert_vars.yml
+  tags: [ssh_ca_enroll]
+
+- name: Preflight (read-only)
+  ansible.builtin.import_tasks: preflight.yml
+  tags: [ssh_ca_enroll]
+
+- name: Step CLI, CA root, user CA key, principals
+  ansible.builtin.import_tasks: step.yml
+  tags: [ssh_ca_enroll]
+
+- name: Break-glass keys (before sshd changes)
+  ansible.builtin.include_tasks:
+    file: breakglass.yml
+    apply: {tags: [ssh_ca_enroll]}
+  when: ssh_ca_breakglass_keys | length > 0
+  tags: [ssh_ca_enroll]
+
+- name: Host certificate
+  ansible.builtin.import_tasks: hostcert.yml
+  tags: [ssh_ca_enroll]
+
+- name: Sshd drop-in with lockout guard
+  ansible.builtin.import_tasks: sshd.yml
+  tags: [ssh_ca_enroll]
+
+- name: Host certificate renewal timer
+  ansible.builtin.import_tasks: renewal.yml
+  tags: [ssh_ca_enroll]
+
+# The old plain key. Its own file, its own assertion.
+- name: Plain-key removal (guarded by the proof ledger)
+  ansible.builtin.include_tasks:
+    file: remove_plain_keys.yml
+    apply: {tags: [ssh_ca_remove_plain_keys]}
+  when: ssh_ca_remove_plain_keys | bool
+  tags: [ssh_ca_remove_plain_keys]

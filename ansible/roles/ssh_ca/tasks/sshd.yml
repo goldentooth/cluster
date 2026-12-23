@@ -1,0 +1,152 @@
+# The sshd drop-in, with a lockout guard (translated from infra/ssh-ca/pi5/enroll.sh apply_sshd):
+#   1. back up the previous drop-in, 2. arm a revert timer, 3. write, 4. sshd -t, 5. reload,
+#   6. log in from the controller with a fresh certificate and nothing else, 7. only then stop the timer.
+# Any failure after 2 puts the previous drop-in back (at once if we can reach the node, else the timer does).
+- name: The drop-in as it should be
+  ansible.builtin.set_fact:
+    ssh_ca_dropin_new: "{{ lookup('ansible.builtin.template', '10-ssh-ca.conf.j2') | trim }}"
+
+# stat first: a missing drop-in (the first enrollment) is an answer, not an error.
+- name: Is there a drop-in on the node
+  ansible.builtin.stat:
+    path: "{{ ssh_ca_dropin_path }}"
+  register: ssh_ca_dropin_stat
+  check_mode: false
+
+- name: The drop-in on the node
+  ansible.builtin.slurp:
+    src: "{{ ssh_ca_dropin_path }}"
+  register: ssh_ca_dropin_old
+  check_mode: false
+  when: ssh_ca_dropin_stat.stat.exists
+
+- name: Is a new host certificate still unverified from an earlier run
+  ansible.builtin.stat:
+    path: "{{ ssh_ca_backup_dir }}/host-cert.unverified"
+  register: ssh_ca_cert_unverified
+  check_mode: false
+
+- name: Does sshd need to change
+  ansible.builtin.set_fact:
+    ssh_ca_dropin_changed: >-
+      {{ not ssh_ca_dropin_stat.stat.exists
+         or (ssh_ca_dropin_old.content | b64decode | trim) != ssh_ca_dropin_new }}
+
+- name: Drop-in would be written (check mode)
+  ansible.builtin.debug:
+    msg: "{{ ssh_ca_dropin_path }} on {{ inventory_hostname }} would become:\n{{ ssh_ca_dropin_new }}"
+  when: ansible_check_mode and (ssh_ca_dropin_changed or ssh_ca_cert_needed or ssh_ca_cert_unverified.stat.exists)
+
+- name: The guard is not armed yet
+  ansible.builtin.set_fact:
+    ssh_ca_guard_armed: false
+
+- name: Guarded change of sshd
+  when: (ssh_ca_dropin_changed or ssh_ca_cert_changed or ssh_ca_cert_unverified.stat.exists) and not ansible_check_mode
+  block:
+    - name: Backup directory and privilege separation directory
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        mode: "{{ item.mode }}"
+      loop:
+        - {path: "{{ ssh_ca_backup_dir }}", mode: "0700"}
+        - {path: "{{ ssh_ca_privsep_dir }}", mode: "0755"}
+
+    - name: Is a revert still pending from an earlier run
+      ansible.builtin.command: systemctl is-active ssh-ca-revert.timer  # noqa: command-instead-of-module
+      register: ssh_ca_revert_pending
+      changed_when: false
+      failed_when: ssh_ca_revert_pending.rc not in [0, 3]
+
+    # A revert still pending means the live file never passed a login: keep the backup taken before it.
+    - name: Back up the previous drop-in
+      ansible.builtin.copy:
+        src: "{{ ssh_ca_dropin_path }}"
+        dest: "{{ ssh_ca_backup_dir }}/10-ssh-ca.conf.prev"
+        remote_src: true
+        owner: "{{ ssh_ca_owner }}"
+        group: "{{ ssh_ca_group }}"
+        mode: "0600"
+      when: ssh_ca_revert_pending.rc != 0 and ssh_ca_dropin_stat.stat.exists
+
+    - name: No previous drop-in, no backup
+      ansible.builtin.file:
+        path: "{{ ssh_ca_backup_dir }}/10-ssh-ca.conf.prev"
+        state: absent
+      when: ssh_ca_revert_pending.rc != 0 and not ssh_ca_dropin_stat.stat.exists
+
+    - name: Revert script
+      ansible.builtin.template:
+        src: ssh-ca-revert.sh.j2
+        dest: "{{ ssh_ca_revert_script_path }}"
+        owner: "{{ ssh_ca_owner }}"
+        group: "{{ ssh_ca_group }}"
+        mode: "0750"
+
+    - name: Clear an earlier revert timer
+      ansible.builtin.shell:  # noqa: command-instead-of-module
+        cmd: systemctl stop ssh-ca-revert.timer; systemctl reset-failed ssh-ca-revert.service ssh-ca-revert.timer; true
+      changed_when: false
+
+    - name: Arm the revert timer (before anything is changed)
+      ansible.builtin.command:
+        argv: [systemd-run, --quiet, --unit=ssh-ca-revert, "--on-active={{ ssh_ca_revert_minutes }}min", "{{ ssh_ca_revert_script_path }}"]
+      changed_when: true
+
+    - name: The guard is armed
+      ansible.builtin.set_fact:
+        ssh_ca_guard_armed: true
+
+    - name: Write the drop-in
+      ansible.builtin.copy:
+        content: "{{ ssh_ca_dropin_new }}\n"
+        dest: "{{ ssh_ca_dropin_path }}"
+        owner: "{{ ssh_ca_owner }}"
+        group: "{{ ssh_ca_group }}"
+        mode: "0644"
+
+    # sshd -t exits 0 even when HostCertificate does not belong to the host key (it only logs
+    # "No matching private key for certificate"), so its output is checked too.
+    - name: Sshd accepts the whole configuration
+      ansible.builtin.command: sshd -t
+      register: ssh_ca_sshd_t
+      changed_when: false
+      failed_when: ssh_ca_sshd_t.rc != 0 or 'certificate' in (ssh_ca_sshd_t.stderr | lower)
+
+    # Whatever brought us into this block (the drop-in, or only a new host certificate) needs sshd to re-read its
+    # files: a reload (never a restart), directly, so a certificate-only change cannot leave the old one served.
+    - name: Reload sshd (reload, not restart)
+      ansible.builtin.command: "systemctl reload {{ ssh_ca_ssh_service }}"  # noqa: command-instead-of-module
+      changed_when: true
+
+    - name: Log in with a fresh certificate and nothing else
+      ansible.builtin.include_tasks: verify.yml
+  rescue:
+    - name: Put the previous sshd drop-in back now
+      ansible.builtin.command: "{{ ssh_ca_revert_script_path }}"
+      register: ssh_ca_reverted
+      changed_when: true
+      failed_when: false
+      when: ssh_ca_guard_armed
+
+    - name: Stop the revert timer (it has nothing left to do)
+      ansible.builtin.command: systemctl stop ssh-ca-revert.timer  # noqa: command-instead-of-module
+      changed_when: true
+      failed_when: false
+      when: ssh_ca_reverted.rc | default(1) == 0
+
+    - name: The change was undone
+      ansible.builtin.fail:
+        msg: >-
+          {{ inventory_hostname }}: the sshd change failed
+          ({{ ansible_failed_result.msg | default('see the failed task above', true) }}) and
+          {% if not ssh_ca_guard_armed %}
+          it failed BEFORE the revert timer was armed: the drop-in was not touched and no revert timer exists.
+          {% elif ssh_ca_reverted.rc | default(1) == 0 %}
+          the previous drop-in (and host certificate, if a new one had been installed) was put back.
+          {% else %}
+          the role could NOT put the previous drop-in back; the revert timer (transient: a reboot within
+          {{ ssh_ca_revert_minutes }} minutes loses it) undoes it within {{ ssh_ca_revert_minutes }} minutes.
+          {% endif %}
+          Backup: {{ ssh_ca_backup_dir }}/10-ssh-ca.conf.prev

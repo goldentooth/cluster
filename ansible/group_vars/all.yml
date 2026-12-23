@@ -24,3 +24,10 @@ goldentooth_pi4_macs:
 
 # New nodes say hello here on every boot; lefford holds the ntfy topic and relays (no secret on the cards).
 goldentooth_hello_url: http://192.168.1.182:8791/up
+
+# SSH certificates (role ssh_ca). Principals nathan's account accepts, mirroring small-council
+# infra/ssh-ca/agents/agents.yml (agents and humans); `nodes` = inventory groups whose sshd accepts it.
+ssh_ca_principals_for_nathan:
+  nathan: {nodes: [pi5, pi4, k3s]}
+  agent-rook: {nodes: [pi5, pi4, k3s]}
+  agent-works-queue: {nodes: [pi5, pi4, k3s]}

@@ -1,0 +1,132 @@
+# Runs on the controller: a new connection with ONLY a user certificate, trusting only the CA's host key line.
+- name: Verification is not configured
+  ansible.builtin.debug:
+    msg: >-
+      !!! NOT VERIFIED on {{ inventory_hostname }}: ssh_ca_verify_cert_path is not set,
+      so nothing proved that a certificate login works.
+      {{ 'ssh_ca_unverified_keep is true: the revert timer is stopped anyway.' if ssh_ca_unverified_keep | bool
+         else 'The revert timer stays armed and puts the previous drop-in back in ' ~ ssh_ca_revert_minutes
+              ~ ' minutes. Verify by hand, then: systemctl stop ssh-ca-revert.timer' }}
+  when: ssh_ca_verify_cert_path | length == 0
+
+- name: The host certificate the node should now be serving
+  ansible.builtin.slurp:
+    src: "{{ ssh_ca_host_cert_path }}"
+  register: ssh_ca_cert_on_node
+  check_mode: false
+  when: ssh_ca_verify_cert_path | length > 0
+
+- name: Verify with a certificate
+  when: ssh_ca_verify_cert_path | length > 0
+  delegate_to: localhost
+  become: false
+  block:
+    - name: The certificate and key exist
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop: ["{{ ssh_ca_verify_cert_path }}", "{{ ssh_ca_verify_key_path }}"]
+      register: ssh_ca_verify_files
+
+    - name: Refuse without them
+      ansible.builtin.assert:
+        that: ssh_ca_verify_files.results | map(attribute='stat.exists') | min
+        fail_msg: "ssh_ca_verify_cert_path / ssh_ca_verify_key_path do not exist on the controller"
+        quiet: true
+
+    # A reload that did not happen (or a certificate sshd did not pick up) would leave the old one served while the
+    # login below still passes: compare what the node serves with the file just installed.
+    - name: The host certificate the node serves
+      ansible.builtin.command:
+        argv: [ssh-keyscan, -c, -t, ed25519, -T, "10", -p, "{{ ssh_ca_verify_port }}", "{{ ansible_host | default(inventory_hostname) }}"]
+      register: ssh_ca_served
+      changed_when: false
+      retries: 3
+      delay: 2
+      until: ssh_ca_served.stdout is search('ssh-ed25519-cert-v01@openssh.com ')
+
+    - name: It is the one on disk, not an older one
+      ansible.builtin.assert:
+        that: (ssh_ca_cert_on_node.content | b64decode).split()[1] in ssh_ca_served.stdout.split()
+        fail_msg: >-
+          {{ inventory_hostname }}: sshd serves a host certificate other than {{ ssh_ca_host_cert_path }}
+          (it was not reloaded, or does not use it)
+        quiet: true
+
+    - name: Known hosts that trust only the host CA
+      ansible.builtin.tempfile:
+        state: file
+        suffix: .known_hosts
+      register: ssh_ca_verify_kh
+
+    - name: Write it
+      ansible.builtin.copy:
+        content: "@cert-authority {{ ssh_ca_host_fqdn }} {{ ssh_ca_host_ca_pubkey | trim }}\n"
+        dest: "{{ ssh_ca_verify_kh.path }}"
+        mode: "0600"
+
+    - name: Certificate-only login
+      ansible.builtin.command:
+        argv:
+          - ssh
+          - -v
+          - -F
+          - /dev/null
+          - -o
+          - BatchMode=yes
+          - -o
+          - ControlMaster=no
+          - -o
+          - ControlPath=none
+          - -o
+          - IdentityAgent=none
+          - -o
+          - IdentitiesOnly=yes
+          - -o
+          - PreferredAuthentications=publickey
+          - -o
+          - StrictHostKeyChecking=yes
+          - -o
+          - UserKnownHostsFile={{ ssh_ca_verify_kh.path }}
+          - -o
+          - GlobalKnownHostsFile=/dev/null
+          - -o
+          - HostKeyAlias={{ ssh_ca_host_fqdn }}
+          - -o
+          - ConnectTimeout=10
+          - -o
+          - CertificateFile={{ ssh_ca_verify_cert_path }}
+          - -i
+          - "{{ ssh_ca_verify_key_path }}"
+          - -p
+          - "{{ ssh_ca_verify_port }}"
+          - "{{ ssh_ca_verify_user | default(ssh_ca_login_user) }}@{{ ansible_host | default(inventory_hostname) }}"
+          - "true"
+      register: ssh_ca_verify_run
+      changed_when: false
+      retries: 3
+      delay: 2
+      until: ssh_ca_verify_run.rc == 0
+
+    - name: The certificate, not a plain key, was accepted
+      ansible.builtin.assert:
+        that: "ssh_ca_verify_run.stderr is search('Server accepts key: .*-CERT ')"
+        fail_msg: "ssh logged in but not with the certificate"
+        quiet: true
+  always:
+    - name: Remove the known hosts file
+      ansible.builtin.file:
+        path: "{{ ssh_ca_verify_kh.path }}"
+        state: absent
+      when: (ssh_ca_verify_kh | default({})).path is defined
+
+# Reached only if the certificate login worked (or verification is skipped and ssh_ca_unverified_keep says keep).
+- name: Stop the revert timer
+  ansible.builtin.command: systemctl stop ssh-ca-revert.timer  # noqa: command-instead-of-module
+  changed_when: true
+  when: ssh_ca_verify_cert_path | length > 0 or ssh_ca_unverified_keep | bool
+
+- name: The new host certificate has passed a login (or the operator keeps it)
+  ansible.builtin.file:
+    path: "{{ ssh_ca_backup_dir }}/host-cert.unverified"
+    state: absent
+  when: ssh_ca_verify_cert_path | length > 0 or ssh_ca_unverified_keep | bool

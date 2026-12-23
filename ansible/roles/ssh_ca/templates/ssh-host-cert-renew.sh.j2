@@ -1,0 +1,56 @@
+#!/bin/sh
+# ansible role ssh_ca: renew this host's SSH certificate through the CA's sshpop provisioner (the certificate
+# and host key prove themselves; no secret on disk). From infra/ssh-ca/lefford/ssh-host-cert-renew.sh.
+# Renews when under a third of the life is left, then sshd -t and reload.
+# Exit codes of `step ssh needs-renewal`: 0 = due, 1 = not due, 2 = no such file, 255 = other error. Only 0 and 1
+# are answers; anything else is a failure of this run.
+set -eu
+CERT={{ ssh_ca_host_cert_path }}
+KEY={{ ssh_ca_host_key_path }}
+STEP={{ ssh_ca_step_bin }}
+NOTIFY="{{ ssh_ca_notify_script }}"
+export STEPPATH=/var/lib/ssh-host-cert-renew
+
+notify() {
+    if [ -n "$NOTIFY" ] && [ -x "$NOTIFY" ]; then
+        "$NOTIFY" "{{ inventory_hostname }} SSH host certificate" "$1" high || true
+    fi
+}
+
+# due WINDOW: 0 = due, 1 = not due; exits the script with 3 on any other result.
+due() {
+    rc=0
+    "$STEP" ssh needs-renewal "$CERT" --expires-in "$1" >/dev/null || rc=$?
+    case "$rc" in
+        0|1) return "$rc" ;;
+        *) echo "step ssh needs-renewal failed (exit $rc)" >&2
+           notify "Cannot check the host certificate (needs-renewal exit $rc). See the ssh-host-cert-renew journal."
+           exit 3 ;;
+    esac
+}
+
+if due "{{ ssh_ca_host_cert_renew_when }}"; then
+    cp -p "$CERT" "$CERT.prev"
+    if ! "$STEP" ssh renew "$CERT" "$KEY" --force --ca-url "{{ ssh_ca_url }}" --root "{{ ssh_ca_root_cert_path }}"; then
+        # Quiet while there is slack (the CA may just be down); the phone hears below the alarm window.
+        if due "{{ ssh_ca_renew_alarm_below }}"; then
+            notify "Renewal through the CA has failed and the certificate expires within {{ ssh_ca_renew_alarm_below }}."
+        fi
+        exit 1
+    fi
+    ssh-keygen -L -f "$CERT" | grep -E 'Valid:'
+    # sshd -t exits 0 even when HostCertificate does not match the host key (it only logs
+    # "No matching private key for certificate"), so a failure is a non-zero exit OR the word on stderr.
+    rc=0
+    out=$(sshd -t 2>&1) || rc=$?
+    if [ "$rc" -ne 0 ] || printf '%s' "$out" | grep -qi certificate; then
+        cp -p "$CERT.prev" "$CERT"
+        echo "sshd -t refused the renewed certificate ($out); the previous one is back" >&2
+        notify "The renewed host certificate failed sshd -t; the previous certificate was put back."
+        exit 1
+    fi
+    systemctl reload {{ ssh_ca_ssh_service }}
+    echo "renewed"
+else
+    echo "not due: $(ssh-keygen -L -f "$CERT" | sed -n 's/^ *Valid: //p')"
+fi

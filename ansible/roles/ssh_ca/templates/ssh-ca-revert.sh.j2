@@ -1,0 +1,16 @@
+#!/bin/sh
+# ansible role ssh_ca: put the previous sshd drop-in back (run by the 5-minute revert timer, or by the role on a failed check).
+# Absent previous = there was none: the drop-in is removed.
+set -eu
+conf={{ ssh_ca_dropin_path }}
+prev={{ ssh_ca_backup_dir }}/10-ssh-ca.conf.prev
+bk={{ ssh_ca_backup_dir }}
+# A host certificate installed since the last verified login goes back too (the marker says it was never verified).
+if [ -f "$bk/host-cert.unverified" ]; then
+    if [ -f "$bk/host-cert.prev" ]; then cp -p "$bk/host-cert.prev" {{ ssh_ca_host_cert_path }}; fi
+    rm -f "$bk/host-cert.unverified"
+fi
+if [ -f "$prev" ]; then cp -p "$prev" "$conf"; else rm -f "$conf"; fi
+sshd -t
+systemctl reload {{ ssh_ca_ssh_service }}
+echo "ssh_ca: previous sshd drop-in restored"

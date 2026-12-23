@@ -818,3 +818,10 @@ def test_real_rsync_copies_bracket_named_and_file_units_literally(env, capsys):
 def test_ssh_user_must_be_a_plain_name(env, user):
     assert env.run("--ssh-user", user) == 2
     assert "ProxyCommand" not in env.shimlog()
+
+
+def test_rsync_never_crosses_a_filesystem_and_keeps_ids():
+    cmd = gt.rsync_pull_cmd("manderly", "/var/lib/longhorn", "/d/manderly/var/lib/longhorn", ["pvc-a"], [], "c", None, False)
+    for flag in ("-aHAX", "-x", "--numeric-ids"):
+        assert flag in cmd
+    assert "--delete" not in cmd and "--delete-excluded" not in cmd

@@ -12,12 +12,20 @@ exact commands; it writes nothing. See plans/goldentooth-step4-prep/datacopy-44.
 
 WEIRWOOD LIMITS (binding, hard-coded below, tested):
   * SeaweedFS volume dirs hold Weirwood snapshots and must not be copied off the
-    cluster before the purge (by Mar 1 2027). They are never listed, sized,
-    hashed or copied unless --weirwood-purge-verified YYYY-MM-DD is given with a
-    date that is <= today and >= 2026-12-30 (the operator affirms the snapshots
-    are deleted and vacuumed).
-  * Nothing runs on 2026-12-27..29 (the analysis run) or before 2026-12-24
-    without --override-date-window "reason".
+    cluster before the purge (by Mar 1 2027). Their top-level names are listed
+    (readdir of the root) but their contents are never read, sized, hashed or
+    copied unless --weirwood-purge-verified YYYY-MM-DD is given with a date that
+    is <= today and >= 2026-12-30 (the operator affirms the snapshots are
+    deleted and vacuumed).
+  * Before 2027-03-01 --go, --verify-only and --restore-plan are refused unless
+    that flag is valid (Loki/Prometheus PVCs may hold Weirwood-derived content;
+    the plan holds all of 4.4 until the purge). The dry run stays allowed.
+  * Nothing runs on 2026-12-27..29 (the analysis run), in any mode, and there is
+    NO override for that window. Before 2026-12-24 only
+    --override-date-window "reason" (non-blank) gets past.
+  * Names containing "weirwood" (any case) are excluded inside units too.
+  * --change must be an OPEN change record (infra/changes/changes.py list)
+    that names the node.
   * Only manderly, norcross, oakheart, payne. Never inchfield (weirwood's DB).
   * Anything named *weirwood* is never copied, with or without any flag.
   * Whitelist, fail closed: a top-level entry this tool does not recognise
@@ -25,7 +33,8 @@ WEIRWOOD LIMITS (binding, hard-coded below, tested):
 
 Exit codes: 0 ok; 2 a gate refused (nothing touched); 3 not enough free space;
 4 verification differs on a --quiesced run; 5 unclassified entries; 6 rsync or
-ssh failed (re-run the same command: it is restartable); 7 not quiesced.
+ssh failed (re-run the same command: it is restartable); 7 not quiesced;
+8 nothing to copy (no allowed units on the node).
 """
 import argparse
 import datetime
@@ -49,6 +58,7 @@ NEVER_NODES = ("inchfield",)
 WINDOW_NOT_BEFORE = datetime.date(2026, 12, 24)
 FREEZE_FIRST = datetime.date(2026, 12, 27)   # Weirwood analysis run
 FREEZE_LAST = datetime.date(2026, 12, 29)
+HOLD_UNTIL = datetime.date(2027, 3, 1)       # Weirwood purge deadline
 PURGE_NOT_BEFORE = datetime.date(2026, 12, 30)
 
 SPACE_FACTOR = 1.3
@@ -86,8 +96,17 @@ SEAWEEDFS_PATTERNS = [
 # local-path PVC dirs are named pvc-<uid>_<namespace>_<claim>.
 KNOWN_UNIT_PATTERNS = ["pvc-*", "local-path-provisioner/pvc-*"]
 
-# "k3s": the new cluster's data dir on the NVMe (ansible/group_vars/pi5.yml); it is not data to copy and must not stop the run
-IGNORED_NAMES = ["lost+found", "k3s"]
+# lost+found, and the Ansible roles' own dirs under /var/lib/longhorn: sd_flasher_dir
+# (sd-flash), netboot_root (gt-netboot), k3s_data_dir (k3s). Not data to copy; they
+# must not stop the run (exit 5), and are never copied (the whitelist ends in exclude-all).
+IGNORED_NAMES = ["lost+found", "sd-flash", "gt-netboot", "k3s"]
+
+# any path component containing this, in any case, is excluded inside units too
+WEIRWOOD_RSYNC = "--exclude=*[Ww][Ee][Ii][Rr][Ww][Oo][Oo][Dd]*"
+WEIRWOOD_FIND = "! -ipath '*weirwood*'"
+DEFAULT_CHANGES_PY = "~/Projects/ndouglas/small-council/infra/changes/changes.py"
+CHANGES_RECENT_HOURS = 168
+CHANGES_LINE_RE = re.compile(r"^(\S+) \[(open|overdue|grace|over)\] (\S+) (\S*) (\S+)\.\.(\S+) \| ")
 
 DEFAULT_CIPHER = "chacha20-poly1305@openssh.com"  # fastest measured on a Pi 4 (no AES instructions)
 RSYNC_BASE = ["-aHAX", "-x", "--numeric-ids", "--partial", "--inplace", "--human-readable"]
@@ -168,15 +187,17 @@ def check_nodes(nodes):
 
 
 def check_date_window(today, override_reason):
-    bad = None
+    """The analysis run (Dec 27-29) has NO override. Before Dec 24 only a
+    non-blank --override-date-window reason gets past."""
+    if FREEZE_FIRST <= today <= FREEZE_LAST:
+        raise Refuse(f"{today} is inside the Weirwood analysis run ({FREEZE_FIRST}..{FREEZE_LAST}): "
+                     "nothing is touched, in any mode, and there is no override")
     if today < WINDOW_NOT_BEFORE:
-        bad = f"{today} is before {WINDOW_NOT_BEFORE}"
-    elif FREEZE_FIRST <= today <= FREEZE_LAST:
-        bad = f"{today} is inside the Weirwood analysis run ({FREEZE_FIRST}..{FREEZE_LAST}): nothing is touched"
-    if bad:
         if override_reason and override_reason.strip():
-            return f"DATE WINDOW OVERRIDDEN ({bad}); reason: {override_reason.strip()}"
-        raise Refuse(bad + "; --override-date-window REASON is the only way past this")
+            return (f"DATE WINDOW OVERRIDDEN ({today} is before {WINDOW_NOT_BEFORE}); "
+                    f"reason: {override_reason.strip()}")
+        raise Refuse(f"{today} is before {WINDOW_NOT_BEFORE}; --override-date-window REASON "
+                     "(non-blank) is the only way past this")
     if override_reason:
         return f"date window not needed today; override reason recorded: {override_reason.strip()}"
     return None
@@ -196,6 +217,35 @@ def check_purge(today, value):
         raise Refuse(f"--weirwood-purge-verified {d} is before {PURGE_NOT_BEFORE}: "
                      "the snapshots cannot have been purged yet")
     return True
+
+
+def check_hold(today, purge_ok, moving):
+    """Before the purge deadline, anything that moves data needs a valid
+    --weirwood-purge-verified. The dry run is exempt."""
+    if moving and today < HOLD_UNTIL and not purge_ok:
+        raise Refuse(f"--go, --verify-only and --restore-plan are held until {HOLD_UNTIL} (Weirwood purge) "
+                     "unless --weirwood-purge-verified YYYY-MM-DD is valid; the dry run is allowed")
+
+
+def check_change_open(changes_py, change, nodes):
+    path = os.path.expanduser(changes_py or os.environ.get("GT_CHANGES_PY") or DEFAULT_CHANGES_PY)
+    if not os.path.isfile(path):
+        raise Refuse(f"cannot verify the change record: {path} not found (--changes-py)")
+    p = subprocess.run([sys.executable, path, "list", "--recent", str(CHANGES_RECENT_HOURS)],
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        raise Refuse(f"changes.py list failed ({p.returncode}): {p.stderr.strip()[-300:]}")
+    for line in p.stdout.splitlines():
+        m = CHANGES_LINE_RE.match(line)
+        if m and m.group(1) == change:
+            if m.group(2) != "open":
+                raise Refuse(f"change {change} is [{m.group(2)}], not open")
+            named = [n for n in m.group(4).split(",") if n]
+            missing = [n for n in nodes if n not in named]
+            if missing:
+                raise Refuse(f"change {change} does not name node(s) {', '.join(missing)} (it names: {m.group(4) or 'none'})")
+            return
+    raise Refuse(f"change {change} is not among the open change records (changes.py list --recent {CHANGES_RECENT_HOURS})")
 
 
 def check_change(change):
@@ -242,8 +292,23 @@ def check_space(free, total_remaining):
 # ----------------------------------------------------------------------------
 # Command construction
 # ----------------------------------------------------------------------------
-def ssh_cmd(node, cipher, remote):
-    return ["ssh", "-o", "BatchMode=yes", "-c", cipher, node, remote]
+def ssh_opts(cfg):
+    """Options shared by every ssh (and by rsync's -e)."""
+    o = ["-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new"]
+    if getattr(cfg, "ssh_known_hosts", None):
+        o += ["-o", "UserKnownHostsFile=" + cfg.ssh_known_hosts]
+    if getattr(cfg, "ssh_identity", None):
+        o += ["-i", cfg.ssh_identity]
+    return o
+
+
+def host_of(cfg, node):
+    u = getattr(cfg, "ssh_user", None)
+    return f"{u}@{node}" if u else node
+
+
+def ssh_cmd(node, cfg, remote):
+    return ["ssh"] + ssh_opts(cfg) + ["-c", cfg.cipher, host_of(cfg, node), remote]
 
 
 def sudo_sh(script):
@@ -254,7 +319,7 @@ def filter_args(allowed_rels, denied_rels):
     """Rsync filter rules: denied first, then a whitelist, then exclude all.
     The final '- *' means nothing unlisted is ever copied, even if it appears
     after the plan was made. First match wins in rsync."""
-    args = []
+    args = [WEIRWOOD_RSYNC]
     for rel in denied_rels:
         args.append("--exclude=/" + rel)
     dirs = []
@@ -272,8 +337,8 @@ def filter_args(allowed_rels, denied_rels):
     return args
 
 
-def rsync_pull_cmd(node, root, target, allowed, denied, cipher, bwlimit, delete, extra=()):
-    ssh = f"ssh -c {cipher} -o BatchMode=yes -o Compression=no"
+def rsync_pull_cmd(node, root, target, allowed, denied, cipher, bwlimit, delete, extra=(), opts=()):
+    ssh = shlex.join(["ssh", "-c", cipher] + list(opts) + ["-o", "Compression=no"])
     cmd = ["rsync"] + RSYNC_BASE + ["--info=progress2,stats2", "-e", ssh,
                                     "--rsync-path=sudo -n rsync"]
     if bwlimit:
@@ -286,8 +351,8 @@ def rsync_pull_cmd(node, root, target, allowed, denied, cipher, bwlimit, delete,
     return cmd
 
 
-def rsync_push_cmd(node, root, source, allowed, denied, cipher, dry):
-    ssh = f"ssh -c {cipher} -o BatchMode=yes -o Compression=no"
+def rsync_push_cmd(node, root, source, allowed, denied, cipher, dry, opts=()):
+    ssh = shlex.join(["ssh", "-c", cipher] + list(opts) + ["-o", "Compression=no"])
     cmd = ["rsync"] + RSYNC_BASE + ["--info=progress2,stats2", "-e", ssh,
                                     "--rsync-path=sudo -n rsync"]
     if dry:
@@ -297,14 +362,19 @@ def rsync_push_cmd(node, root, source, allowed, denied, cipher, dry):
     return cmd
 
 
-def manifest_script(root, rels):
-    """Shell script (run in the root) that prints sorted-able manifest lines:
-    'F<TAB>size<TAB>path', 'L<TAB>target<TAB>path', 'H<TAB>sha256<TAB>path'."""
+def manifest_script(root, rels, strict=True):
+    """Shell script (run in the root) that prints manifest lines:
+    'F<TAB>size<TAB>path', 'L<TAB>target<TAB>path', 'H<TAB>sha256<TAB>path'.
+    Stops at once if the cd fails. strict: a failing sha256sum fails the script
+    (a live source may lose files between find and hash, so it is tolerated there).
+    Names containing 'weirwood' are dropped from every find."""
     units = " ".join(shlex.quote("./" + r) for r in rels)
-    return (f"cd {shlex.quote(root)} && "
-            f"find {units} \\( -type f -printf 'F\\t%s\\t%p\\n' \\) -o \\( -type l -printf 'L\\t%l\\t%p\\n' \\) ; "
-            f"find {units} -type f -print0 | xargs -0 -r -P {HASH_JOBS} -n 32 sha256sum | "
-            f"sed -e 's/^\\\\//' -e 's/^\\([0-9a-f]*\\)  /H\\t\\1\\t/'")
+    keep = WEIRWOOD_FIND
+    fail = "exit 1" if strict else "true"
+    return (f"cd {shlex.quote(root)} || exit 1; "
+            f"find {units} {keep} \\( \\( -type f -printf 'F\\t%s\\t%p\\n' \\) -o \\( -type l -printf 'L\\t%l\\t%p\\n' \\) \\) ; "
+            f"h=$(find {units} {keep} -type f -print0 | xargs -0 -r -P {HASH_JOBS} -n 32 sha256sum) || {fail}; "
+            f"printf '%s\\n' \"$h\" | sed -e 's/^\\\\//' -e 's/^\\([0-9a-f]*\\)  /H\\t\\1\\t/'")
 
 
 def parse_manifest(text):
@@ -379,7 +449,7 @@ def enumerate_units(node, root, cfg, log):
     inside a SeaweedFS directory."""
     def listdir(path):
         script = f"find {shlex.quote(path)} -mindepth 1 -maxdepth 1 -printf '%y %f\\n'"
-        p = run_capture(ssh_cmd(node, cfg.cipher, sudo_sh(script)), log)
+        p = run_capture(ssh_cmd(node, cfg, sudo_sh(script)), log)
         out = []
         for ln in p.stdout.splitlines():
             if len(ln) > 2 and ln[1] == " ":
@@ -438,8 +508,8 @@ def plan_node(node, cfg, log):
                 unclassified.append(rel)
         sizes = {}
         if allowed:
-            script = f"cd {shlex.quote(root)} && du -sb -- " + " ".join(shlex.quote("./" + r) for r in allowed)
-            p = run_capture(ssh_cmd(node, cfg.cipher, sudo_sh(script)), log)
+            script = f"cd {shlex.quote(root)} && du -sb --exclude='*[Ww][Ee][Ii][Rr][Ww][Oo][Oo][Dd]*' -- " + " ".join(shlex.quote("./" + r) for r in allowed)
+            p = run_capture(ssh_cmd(node, cfg, sudo_sh(script)), log)
             for ln in p.stdout.splitlines():
                 sz, _, path = ln.partition("\t")
                 if sz.isdigit():
@@ -465,6 +535,10 @@ def do_node(node, cfg, today, log):
             log.line(f"   copy {u} {d['sizes'].get(u, '?')}")
         for u in d["denied"]:
             log.line(f"   SKIP {u}")
+    if not any(d["allowed"] for d in plan["roots"].values()):
+        log.line(f"{node}: NOTHING TO COPY: no allowed units on the node (everything is held back or ignored). "
+                 "Not verified, nothing done.")
+        return 8
     node_dir = os.path.join(cfg.real_dest, node)
     have = free_and_have(cfg.real_dest, node_dir)
     remaining = max(0, plan["total"] - have)
@@ -477,8 +551,9 @@ def do_node(node, cfg, today, log):
         if not d["allowed"]:
             continue
         target = dest_for(cfg.real_dest, node, root)
-        cmds.append((root, target, d, rsync_pull_cmd(node, root, target, d["allowed"], d["denied"],
-                                                     cfg.cipher, cfg.bwlimit, cfg.delete)))
+        cmds.append((root, target, d, rsync_pull_cmd(host_of(cfg, node), root, target, d["allowed"], d["denied"],
+                                                     cfg.cipher, cfg.bwlimit, cfg.delete,
+                                                     opts=ssh_opts(cfg))))
     for _r, _t, _d, c in cmds:
         log.line("PLAN: " + shlex.join(c))
     if not cfg.go:
@@ -496,9 +571,9 @@ def go_node(node, cfg, plan, cmds, log):
     try:
         log.line(f"change {cfg.change}; node {node}; quiesced={cfg.quiesced}; delete={cfg.delete}")
         if cfg.quiesced:
-            busy = open_users(node, cfg, log)
+            busy = open_users(node, cfg, plan, log)
             if busy:
-                log.line("NOT QUIESCED: processes on the node still have files open under the source roots: "
+                log.line("NOT QUIESCED: processes on the node still have files open under the units to copy: "
                          + ", ".join(busy))
                 log.line("Scale the workloads to 0 and wait for the pods to end, then re-run.")
                 return 7
@@ -522,12 +597,17 @@ def go_node(node, cfg, plan, cmds, log):
         f.close()
 
 
-def open_users(node, cfg, log):
-    lnames = " -o ".join(f"-lname {shlex.quote(r + '/*')}" for r in ROOTS)
-    pats = "|".join(re.escape(r) for r in ROOTS)
+def open_users(node, cfg, plan, log):
+    """Processes holding files open under the ALLOWED units only (never the
+    whole roots: the k3s data dir and SeaweedFS dirs are not scanned or named)."""
+    paths = [f"{root}/{u}" for root, d in plan["roots"].items() for u in d["allowed"]]
+    if not paths:
+        return []
+    lnames = " -o ".join(f"-lname {shlex.quote(x)} -o -lname {shlex.quote(x + '/*')}" for x in paths)
+    fixed = " ".join("-e " + shlex.quote(" " + x + "/") for x in paths)
     script = (f"find /proc/[0-9]*/fd -maxdepth 1 \\( {lnames} \\) 2>/dev/null | cut -d/ -f3; "
-              f"grep -l -E {shlex.quote(' (' + pats + ')/')} /proc/[0-9]*/maps 2>/dev/null | cut -d/ -f3; true")
-    p = run_capture(ssh_cmd(node, cfg.cipher, sudo_sh(script)), log)
+              f"grep -l -F {fixed} /proc/[0-9]*/maps 2>/dev/null | cut -d/ -f3; true")
+    p = run_capture(ssh_cmd(node, cfg, sudo_sh(script)), log)
     own = {str(os.getpid())}
     return sorted(set(p.stdout.split()) - own)
 
@@ -541,23 +621,28 @@ def verify_node(node, cfg, plan, meta, log):
             continue
         log.line(f"-- verify {node}:{root} (sha256 both sides, {HASH_JOBS} parallel hashers each)")
         target = dest_for(cfg.real_dest, node, root)
-        script = manifest_script(root, rels)
+        script = manifest_script(root, rels, strict=cfg.quiesced)
         local_script = manifest_script(target, rels)
         res = {}
 
-        def run_src():
-            res["src"] = run_capture(ssh_cmd(node, cfg.cipher, sudo_sh(script)), log).stdout
-
-        def run_dst():
-            res["dst"] = run_capture(["sh", "-c", local_script], log).stdout
-        ts = [threading.Thread(target=run_src), threading.Thread(target=run_dst)]
         errs = []
+
+        def guarded(key, fn):
+            try:
+                res[key] = fn()
+            except Refuse as e:
+                errs.append(e)
+
+        ts = [threading.Thread(target=guarded, args=("src", lambda: run_capture(
+                  ssh_cmd(node, cfg, sudo_sh(script)), log).stdout)),
+              threading.Thread(target=guarded, args=("dst", lambda: run_capture(
+                  ["sh", "-c", local_script], log).stdout))]
         for t in ts:
             t.start()
         for t in ts:
             t.join()
-        if "src" not in res or "dst" not in res:
-            raise Refuse("manifest step failed", code=6)
+        if errs or "src" not in res or "dst" not in res:
+            raise errs[0] if errs else Refuse("manifest step failed", code=6)
         base = os.path.join(meta, f"{cfg.change}-{root.strip('/').replace('/', '_')}")
         with open(base + ".src.manifest", "w") as fh:
             fh.write(res["src"])
@@ -584,7 +669,7 @@ def verify_node(node, cfg, plan, meta, log):
                                   "diff_counts": {k: len(v) for k, v in diff.items()},
                                   "manifest_src": base + ".src.manifest",
                                   "manifest_dest": base + ".dest.manifest", "diff": base + ".diff"}
-    summary["verified"] = bool(cfg.quiesced and total_diff == 0)
+    summary["verified"] = bool(cfg.quiesced and total_diff == 0 and summary["roots"])
     with open(os.path.join(meta, f"{cfg.change}.summary.json"), "w") as fh:
         json.dump(summary, fh, indent=1)
     if total_diff == 0 and cfg.quiesced:
@@ -623,8 +708,8 @@ def restore_plan(cfg, log):
                     c = classify(rel, cfg.purge_ok, cfg.allow_paths, cfg.excludes)
                     (allowed if c == "allow" else denied).append(rel)
             log.line(f"# {node} {root}: restore {len(allowed)} units; held back {len(denied)}")
-            log.line("  1. dry run: " + shlex.join(rsync_push_cmd(node, root, src, allowed, denied, cfg.cipher, True)))
-            log.line("  2. real:    " + shlex.join(rsync_push_cmd(node, root, src, allowed, denied, cfg.cipher, False)))
+            log.line("  1. dry run: " + shlex.join(rsync_push_cmd(host_of(cfg, node), root, src, allowed, denied, cfg.cipher, True, ssh_opts(cfg))))
+            log.line("  2. real:    " + shlex.join(rsync_push_cmd(host_of(cfg, node), root, src, allowed, denied, cfg.cipher, False, ssh_opts(cfg))))
     log.line("After: re-run this tool with --verify-only to compare node and copy, then start the workloads.")
     log.line("Ownership: rsync -aHAX --numeric-ids on both ends; the copy keeps uid/gid only if lefford ran it as root.")
     return 0
@@ -655,7 +740,14 @@ def build_parser():
                    help="admit an unclassified unit by exact relative path (cannot override SeaweedFS or Weirwood rules)")
     p.add_argument("--weirwood-purge-verified", metavar="YYYY-MM-DD",
                    help="I checked the Weirwood snapshots are deleted and vacuumed (date >= 2026-12-30, <= today)")
-    p.add_argument("--override-date-window", metavar="REASON")
+    p.add_argument("--override-date-window", metavar="REASON",
+                   help="only for dates BEFORE 2026-12-24 (non-blank reason); there is no override for 2026-12-27..29")
+    p.add_argument("--ssh-user", metavar="USER", help="ssh login on the Pi 5s (root on lefford has no ssh aliases)")
+    p.add_argument("--ssh-identity", metavar="PATH", help="private key file (used with IdentitiesOnly=yes)")
+    p.add_argument("--ssh-known-hosts", metavar="PATH",
+                   help="dedicated UserKnownHostsFile (StrictHostKeyChecking=accept-new); required except for --restore-plan")
+    p.add_argument("--changes-py", metavar="PATH",
+                   help="infra/changes/changes.py (default: $GT_CHANGES_PY, else " + DEFAULT_CHANGES_PY + ")")
     p.add_argument("--allow-nonroot", action="store_true", help="tests only: ownership is not preserved")
     return p
 
@@ -673,22 +765,30 @@ def main(argv=None, today=None):
         if note:
             log.line(note)
         check_nodes(a.nodes)
+        check_change_open(a.changes_py, a.change, a.nodes)
         purge_ok = check_purge(today, a.weirwood_purge_verified)
+        check_hold(today, purge_ok, a.go or a.restore_plan or a.verify_only)
         log.line("SeaweedFS paths: " + (f"INCLUDED (purge verified by operator on {a.weirwood_purge_verified})"
-                                        if purge_ok else "EXCLUDED (Weirwood hold: not listed, sized, hashed or copied)"))
+                                        if purge_ok else "EXCLUDED (Weirwood hold: top-level names are listed, contents never read, sized, hashed or copied)"))
         log.line("Weirwood paths (*weirwood*) are always excluded.")
         cfg.real_dest = check_dest(a.dest)
         if not a.restore_plan and os.geteuid() != 0 and not a.allow_nonroot:
             raise Refuse("run as root (ownership must be preserved); --allow-nonroot is for tests")
         if a.verify_only and not a.go:
             raise Refuse("--verify-only needs --go")
+        if not a.restore_plan:
+            if not a.ssh_known_hosts:
+                raise Refuse("--ssh-known-hosts PATH (a dedicated known_hosts file) is required")
+            if a.ssh_identity and not os.path.isfile(a.ssh_identity):
+                raise Refuse(f"--ssh-identity {a.ssh_identity} is not a file")
         if a.jobs < 1:
             raise Refuse("--jobs must be >= 1")
         if not shutil.which("ssh") or not shutil.which("rsync"):
             raise Refuse("ssh and rsync must be on PATH")
         cfg.__dict__.update(nodes=a.nodes, go=a.go, change=a.change, cipher=a.cipher, bwlimit=a.bwlimit,
                             delete=a.delete, quiesced=a.quiesced, verify=a.verify, verify_only=a.verify_only,
-                            excludes=a.exclude, allow_paths=a.allow_path, purge_ok=purge_ok)
+                            excludes=a.exclude, allow_paths=a.allow_path, purge_ok=purge_ok, ssh_user=a.ssh_user, ssh_identity=a.ssh_identity,
+                            ssh_known_hosts=a.ssh_known_hosts)
         if a.restore_plan:
             return restore_plan(cfg, log)
         rcs = {}

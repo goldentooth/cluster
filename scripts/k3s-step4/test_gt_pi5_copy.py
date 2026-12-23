@@ -20,7 +20,8 @@ import gt_pi5_copy as gt  # noqa: E402
 
 D = datetime.date
 OK_DAY = D(2026, 12, 26)
-LATE_DAY = D(2027, 1, 5)
+LATE_DAY = D(2027, 1, 5)       # after the purge date floor, still inside the hold
+AFTER_HOLD = D(2027, 3, 2)
 CHG = "chg-20261226-0900-abcd"
 REAL_RSYNC = shutil.which("rsync")
 
@@ -70,6 +71,22 @@ def env(tmp_path, monkeypatch):
     w(lh / "local-path-provisioner/pvc-eee_weirwood_snap/db", b"participant data")
     w(opt / "pvc-ddd_pds_pds-data/db.sqlite", os.urandom(40_000))
     os.symlink("db.sqlite", opt / "pvc-ddd_pds_pds-data/link")
+    w(lh / "local-path-provisioner/pvc-fff_default_data/keep.txt", b"keep")
+    w(lh / "local-path-provisioner/pvc-fff_default_data/weirwood-snapshot.tar", b"PARTICIPANT")
+    w(lh / "local-path-provisioner/pvc-fff_default_data/sub/WeirWood-notes.txt", b"PARTICIPANT")
+    w(lh / "local-path-provisioner/pvc-fff_default_data/Weirwood-dir/inner.bin", b"PARTICIPANT")
+    w(lh / "sd-flash/image.img", b"img")
+    w(lh / "gt-netboot/tftp/x", b"x")
+    w(lh / "k3s/server/db", b"etcd")
+    stub = tmp_path / "changes_stub.py"
+    stub.write_text("import sys\nprint(open(%r).read(), end='')\n" % str(tmp_path / "changes.txt"))
+    def set_changes(line=None, nodes="manderly,norcross,oakheart,payne", state="open", cid=CHG):
+        (tmp_path / "changes.txt").write_text(
+            line if line is not None else
+            f"{cid} [{state}] goldentooth {nodes} 2026-12-26T09:00..2026-12-26T12:00 | Rook: x | why: y | expect: -\n")
+    set_changes()
+    ident = tmp_path / "id_test"
+    ident.write_text("not a key")
     dest = tmp_path / "dest"
     dest.mkdir()
     monkeypatch.setattr(gt, "free_bytes", lambda p: 10**12)
@@ -78,8 +95,13 @@ def env(tmp_path, monkeypatch):
         pass
     e = E()
     e.tmp, e.log, e.lh, e.opt, e.dest, e.w = tmp_path, log, lh, opt, dest, w
+    e.set_changes, e.ident, e.stub = set_changes, ident, stub
 
-    def run(*args, today=OK_DAY, nodes=("manderly",), change=CHG, dest_arg=None, nonroot=True, capsys=None):
+    def run(*args, today=None, nodes=("manderly",), change=CHG, dest_arg=None, nonroot=True, capsys=None,
+            known_hosts=True, changes_py=True):
+        if today is None:
+            moving = any(a in args for a in ("--go", "--restore-plan", "--verify-only"))
+            today = AFTER_HOLD if moving else OK_DAY
         argv = []
         if nodes is not None:
             argv += ["--nodes", *nodes]
@@ -88,6 +110,10 @@ def env(tmp_path, monkeypatch):
         argv += ["--dest", str(dest) if dest_arg is None else dest_arg]
         if nonroot:
             argv += ["--allow-nonroot"]
+        if known_hosts:
+            argv += ["--ssh-known-hosts", str(tmp_path / "known_hosts")]
+        if changes_py:
+            argv += ["--changes-py", str(stub)]
         argv += list(args)
         rc = gt.main(argv, today=today)
         return rc
@@ -118,11 +144,14 @@ def test_date_window_unit(day, ok):
             gt.check_date_window(day, None)
 
 
-def test_date_override_needs_reason():
-    assert "OVERRIDDEN" in gt.check_date_window(D(2026, 12, 28), "emergency, change X")
+def test_date_override_needs_reason_and_only_before_the_window():
+    assert "OVERRIDDEN" in gt.check_date_window(D(2026, 12, 23), "emergency, change X")
     for r in ("", "   ", None):
         with pytest.raises(gt.Refuse):
-            gt.check_date_window(D(2026, 12, 28), r)
+            gt.check_date_window(D(2026, 12, 23), r)
+    for day in (D(2026, 12, 27), D(2026, 12, 28), D(2026, 12, 29)):   # the analysis run: no override at all
+        with pytest.raises(gt.Refuse):
+            gt.check_date_window(day, "a very good reason")
 
 
 @pytest.mark.parametrize("day", [D(2026, 12, 23), D(2026, 12, 27), D(2026, 12, 28), D(2026, 12, 29)])
@@ -134,10 +163,20 @@ def test_window_refuses_everything_before_any_ssh(env, day, extra, capsys):
     assert tree(env.dest) == []
 
 
-def test_window_override_goes_ahead_and_is_logged(env, capsys):
-    assert env.run("--override-date-window", "change X needs it", today=D(2026, 12, 28)) == 0
+def test_before_dec24_override_goes_ahead_and_is_logged(env, capsys):
+    assert env.run("--override-date-window", "change X needs it", today=D(2026, 12, 23)) == 0
     out = capsys.readouterr().out
     assert "DATE WINDOW OVERRIDDEN" in out and "change X needs it" in out
+    assert env.run("--override-date-window", "  ", today=D(2026, 12, 23)) == 2
+
+
+@pytest.mark.parametrize("day", [D(2026, 12, 27), D(2026, 12, 28), D(2026, 12, 29)])
+@pytest.mark.parametrize("extra", [[], ["--go"], ["--restore-plan"], ["--go", "--verify-only"]])
+def test_analysis_run_has_no_override(env, day, extra, capsys):
+    assert env.run(*extra, "--override-date-window", "urgent", "--weirwood-purge-verified", "2026-12-30",
+                   today=day) == 2
+    assert "no override" in capsys.readouterr().out
+    assert env.shimlog() == "" and tree(env.dest) == []
 
 
 # ------------------------------------------------------------------ gate (c): nodes, change
@@ -244,7 +283,7 @@ def test_purge_flag_unit(val, today, ok):
 
 
 def test_without_purge_flag_seaweed_is_never_touched(env, capsys):
-    assert env.run("--go", today=LATE_DAY) == 0
+    assert env.run("--go", today=AFTER_HOLD) == 0
     out = capsys.readouterr().out
     log = env.shimlog()
     got = tree(env.copied())
@@ -252,7 +291,7 @@ def test_without_purge_flag_seaweed_is_never_touched(env, capsys):
     assert any("pvc-aaa_monitoring_prometheus/chunks/0001" in p for p in got)
     assert any("pvc-bbb_downdelving_world/level.dat" in p for p in got)   # level.dat is not a SeaweedFS file
     assert any("pds-data/db.sqlite" in p for p in got)
-    # never listed inside, sized or hashed: the only mentions are exclusion rules and the skip lines
+    # names listed at top level only; contents never read, sized or hashed: the only mentions are exclusion rules and the skip lines
     for line in log.splitlines():
         if "object_store" in line or "filer_store" in line:
             assert "--exclude=/object_store" in line or "--exclude=/filer_store" in line
@@ -295,7 +334,7 @@ def test_exclude_option_and_unclassified_stop(env, capsys):
 
 def test_whitelist_filter_ends_with_exclude_all(env):
     args = gt.filter_args(["local-path-provisioner/pvc-a"], ["object_store"])
-    assert args == ["--exclude=/object_store", "--include=/local-path-provisioner/",
+    assert args == [gt.WEIRWOOD_RSYNC, "--exclude=/object_store", "--include=/local-path-provisioner/",
                     "--include=/local-path-provisioner/pvc-a/***", "--exclude=*"]
 
 
@@ -452,7 +491,7 @@ def test_restore_plan_prints_only(env, capsys):
     open(env.log, "w").close()
     capsys.readouterr()
     # without the flag, SeaweedFS is held back in the restore too
-    assert env.run("--restore-plan", today=LATE_DAY) == 0
+    assert env.run("--restore-plan", today=AFTER_HOLD) == 0
     out = capsys.readouterr().out
     assert env.shimlog() == ""                                 # no ssh, no rsync
     plans = [l for l in out.splitlines() if l.startswith("  1. ") or l.startswith("  2. ")]
@@ -477,3 +516,157 @@ def test_help_documents_gates(capsys):
         gt.main(["--help"])
     out = capsys.readouterr().out
     assert "--weirwood-purge-verified" in out and "2026-12-27..29" in out and "never inchfield".lower() in out.lower()
+
+
+# ------------------------------------------------------------------ fixes from the adversarial review
+@pytest.mark.parametrize("extra", [["--go"], ["--go", "--verify-only"], ["--restore-plan"]])
+def test_data_movement_held_before_march_first_without_purge_flag(env, extra, capsys):
+    assert env.run(*extra, today=LATE_DAY) == 2
+    assert "held until 2027-03-01" in capsys.readouterr().out
+    assert env.shimlog() == "" and tree(env.dest) == []
+    assert env.run(*extra, today=D(2027, 2, 28)) == 2
+
+
+def test_dry_run_allowed_inside_the_hold_and_flag_lifts_it(env):
+    assert env.run(today=LATE_DAY) == 0
+    assert env.run("--go", "--weirwood-purge-verified", "2026-12-30", today=LATE_DAY) == 0
+    assert env.run("--restore-plan", "--weirwood-purge-verified", "2026-12-30", today=LATE_DAY) == 0
+    assert env.run("--go", today=D(2027, 3, 1)) == 0                    # hold date reached
+
+
+@pytest.mark.parametrize("flag", ["2026-12-29", "2027-02-01", "nonsense"])
+def test_invalid_purge_flag_does_not_lift_the_hold(env, flag):
+    assert env.run("--go", "--weirwood-purge-verified", flag, today=LATE_DAY) == 2
+    assert env.shimlog() == ""
+
+
+@pytest.mark.parametrize("flag", [[], ["--weirwood-purge-verified", "2026-12-30"]])
+def test_weirwood_names_excluded_inside_units(env, flag):
+    today = LATE_DAY if flag else AFTER_HOLD
+    assert env.run("--go", "--quiesced", *flag, today=today) == 0       # manifests agree: both skip them
+    got = tree(env.copied())
+    assert any(p.endswith("pvc-fff_default_data/keep.txt") for p in got)
+    assert not any("weirwood" in p.replace(str(env.tmp).lstrip("/"), "").lower()
+                   for p in got if not p.startswith("_gt_copy/"))
+    meta = env.dest / "manderly/_gt_copy"
+    for m in meta.glob("*.manifest"):
+        assert "weirwood" not in m.read_text().lower()
+    rs = [l for l in env.shimlog().splitlines() if l.startswith("rsync ") and "--server" not in l]
+    assert rs and all(l.split("--exclude=")[1].startswith("*[Ww][Ee][Ii][Rr][Ww][Oo][Oo][Dd]*") for l in rs)
+
+
+def test_weirwood_rule_is_the_first_filter_and_find_drops_the_names():
+    args = gt.filter_args(["a"], ["b"])
+    assert args[0] == "--exclude=*[Ww][Ee][Ii][Rr][Ww][Oo][Oo][Dd]*"
+    assert "! -ipath '*weirwood*'" in gt.manifest_script("/r", ["a"])
+
+
+def test_ansible_role_dirs_are_ignored_not_unclassified(env, capsys):
+    assert env.run("--go") == 0
+    assert "UNCLASSIFIED" not in capsys.readouterr().out
+    got = tree(env.copied())
+    assert not any(x in p for p in got for x in ("sd-flash", "gt-netboot", "/k3s/", "k3s/server"))
+
+
+def test_ssh_identity_user_and_known_hosts_are_used_everywhere(env):
+    kh = str(env.tmp / "gt_known_hosts")
+    assert env.run("--go", "--ssh-user", "gtcopy", "--ssh-identity", str(env.ident),
+                   "--ssh-known-hosts", kh, "--quiesced") == 0
+    lines = [l for l in env.shimlog().splitlines() if l.startswith(("ssh ", "rsync ")) and "--server" not in l]
+    assert lines
+    for l in lines:
+        for need in ("BatchMode=yes", "IdentitiesOnly=yes", "StrictHostKeyChecking=accept-new",
+                     "UserKnownHostsFile=" + kh, str(env.ident), "gtcopy@manderly"):
+            assert need in l, (need, l[:200])
+
+
+def test_ssh_known_hosts_required_and_identity_must_exist(env):
+    assert env.run(known_hosts=False) == 2
+    assert env.run("--ssh-identity", str(env.tmp / "nope")) == 2
+    assert env.shimlog() == ""
+    assert env.run("--restore-plan", known_hosts=False, today=AFTER_HOLD) == 0   # prints only
+
+
+def test_change_must_be_open_and_name_the_node(env, capsys):
+    env.set_changes(state="over")
+    assert env.run() == 2 and "not open" in capsys.readouterr().out
+    env.set_changes(state="overdue")
+    assert env.run() == 2
+    env.set_changes(nodes="norcross,oakheart")
+    assert env.run() == 2 and "does not name" in capsys.readouterr().out
+    env.set_changes(cid="chg-20261226-0900-0000")
+    assert env.run() == 2 and "not among the open" in capsys.readouterr().out
+    env.set_changes(line="")
+    assert env.run("--go") == 2
+    assert env.run(changes_py=False) in (0, 2)       # default path: may or may not exist here
+    assert env.shimlog() == ""
+    env.set_changes(nodes="manderly,payne")
+    assert env.run(nodes=("manderly", "payne")) == 0
+    assert env.run(nodes=("manderly", "norcross")) == 2
+
+
+def test_change_check_refuses_when_changes_py_is_missing(env):
+    with pytest.raises(gt.Refuse):
+        gt.check_change_open(str(env.tmp / "nope.py"), CHG, ["manderly"])
+
+
+def test_quiesced_scan_covers_only_allowed_units(env):
+    import time
+    denied = next(env.lh.rglob("object_store/1.dat"))
+    p = subprocess.Popen(["sh", "-c", f"exec 3<{denied}; exec sleep 30"])
+    try:
+        time.sleep(0.5)
+        assert env.run("--go", "--quiesced") == 0                       # a SeaweedFS file open is not scanned
+    finally:
+        p.kill(); p.wait()
+    scans = [l for l in env.shimlog().splitlines() if "/proc/" in l]
+    assert scans
+    for l in scans:
+        for banned in ("object_store", "filer_store", "sd-flash", "gt-netboot", "k3s", "seaweed"):
+            assert banned not in l, banned
+        assert "pvc-aaa_monitoring_prometheus" in l
+
+
+def test_manifest_script_stops_when_cd_fails(tmp_path):
+    work = tmp_path / "cwd"
+    (work / "u").mkdir(parents=True)
+    (work / "u/f").write_text("x")
+    script = gt.manifest_script(str(tmp_path / "missing-root"), ["u"])
+    p = subprocess.run(["sh", "-c", script], cwd=work, capture_output=True, text=True)
+    assert p.returncode != 0 and p.stdout.strip() == ""                 # the second find must not run in cwd
+    ok = subprocess.run(["sh", "-c", gt.manifest_script(str(work), ["u"])], capture_output=True, text=True)
+    assert ok.returncode == 0 and "H\t" in ok.stdout and "F\t1\t./u/f" in ok.stdout
+
+
+def test_hash_failure_is_fatal_when_strict_and_tolerated_when_live(tmp_path):
+    (tmp_path / "u").mkdir()
+    (tmp_path / "u/f").write_text("x")
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "sha256sum").write_text("#!/bin/sh\nexit 1\n")
+    (fake / "sha256sum").chmod(0o755)
+    env = dict(os.environ, PATH=f"{fake}:{os.environ['PATH']}")
+    strict = subprocess.run(["sh", "-c", gt.manifest_script(str(tmp_path), ["u"], True)], env=env, capture_output=True, text=True)
+    live = subprocess.run(["sh", "-c", gt.manifest_script(str(tmp_path), ["u"], False)], env=env, capture_output=True, text=True)
+    assert strict.returncode != 0 and live.returncode == 0
+
+
+def test_missing_dest_root_fails_the_verify_instead_of_passing(env, capsys):
+    assert env.run("--go", "--quiesced") == 0
+    shutil.rmtree(env.dest / "manderly" / str(env.opt).lstrip("/"))
+    assert env.run("--go", "--quiesced", "--verify-only") == 6
+
+
+def test_node_with_no_allowed_units_is_not_verified(env, capsys):
+    ex = ["--exclude", "pvc-*", "--exclude", "local-path-provisioner/pvc-*"]
+    assert env.run("--go", "--quiesced", *ex) == 8
+    out = capsys.readouterr().out
+    assert "VERIFIED" not in out and "NOTHING TO COPY" in out
+    assert not any(l.startswith("rsync ") for l in env.shimlog().splitlines())
+    assert env.run(*ex) == 8                                             # the dry run says so too
+
+
+def test_wording_lists_names_but_reads_no_contents(env, capsys):
+    assert env.run() == 0
+    out = capsys.readouterr().out
+    assert "top-level names are listed" in out and "not listed, sized" not in out

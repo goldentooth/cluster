@@ -1,0 +1,21 @@
+# Added to the login user's authorized_keys; exclusive: false, so no other key is ever removed.
+# Options (verify-required, ...) are part of the key line itself.
+- name: Each break-glass line is a public key
+  ansible.builtin.assert:
+    that: item is search('(^|[ ,])(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp[0-9]+|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com) [A-Za-z0-9+/=]+')
+    fail_msg: "ssh_ca_breakglass_keys has a line that is not a public key"
+    quiet: true
+  loop: "{{ ssh_ca_breakglass_keys }}"
+  no_log: true
+
+- name: Break-glass keys
+  ansible.posix.authorized_key:
+    user: "{{ ssh_ca_login_user }}"
+    path: "{{ ssh_ca_authorized_keys_path }}"
+    key: "{{ item }}"
+    state: present
+    exclusive: false
+    manage_dir: false
+  loop: "{{ ssh_ca_breakglass_keys }}"
+  loop_control:
+    label: "{{ item.split() | last | truncate(30, True, '...') }}"

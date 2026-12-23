@@ -1,0 +1,71 @@
+# Removal of the old plain keys. Nothing else in this role removes a key.
+# It refuses unless the proof ledger (infra/ssh-ca/agents/prove/prove-nodes) shows, for EVERY host of
+# ssh_ca_proof_groups (all of inventory, not just the ones --limit selects), a certificate login newer than
+# ssh_ca_proof_max_age_days and a CA-down drill newer than the same age. The check runs on the controller, once.
+- name: Key bodies of the two lists
+  ansible.builtin.set_fact:
+    ssh_ca_remove_bodies: "{{ ssh_ca_plain_keys_to_remove | map('regex_search', '[A-Za-z0-9+/=]{40,}') | list }}"
+    ssh_ca_breakglass_bodies: "{{ ssh_ca_breakglass_keys | map('regex_search', '[A-Za-z0-9+/=]{40,}') | list }}"
+  run_once: true
+
+- name: Something to remove, a ledger to read, a way back in
+  ansible.builtin.assert:
+    that:
+      - ssh_ca_plain_keys_to_remove | length > 0
+      - ssh_ca_proof_ledger | length > 0
+      - ssh_ca_breakglass_keys | length > 0
+      - ssh_ca_remove_bodies | intersect(ssh_ca_breakglass_bodies) | length == 0
+    fail_msg: >-
+      Removal needs ssh_ca_plain_keys_to_remove (non-empty), ssh_ca_proof_ledger (a path on the controller),
+      ssh_ca_breakglass_keys (non-empty: a way in must remain), and no key may be in both lists.
+    quiet: true
+  run_once: true
+
+- name: The ledger
+  ansible.builtin.slurp:
+    src: "{{ ssh_ca_proof_ledger }}"
+  delegate_to: localhost
+  become: false
+  run_once: true
+  register: ssh_ca_ledger
+  failed_when: false
+
+- name: Hosts that must be proven (all of the groups, whatever --limit says)
+  ansible.builtin.set_fact:
+    ssh_ca_proof_hosts: "{{ ssh_ca_proof_groups | map('extract', groups) | flatten | unique | sort }}"
+  run_once: true
+
+- name: What the ledger says against the proof needed
+  ansible.builtin.set_fact:
+    ssh_ca_ledger_problems: >-
+      {{ ['cannot read the proof ledger ' ~ ssh_ca_proof_ledger] if ssh_ca_ledger is failed
+         else (ssh_ca_ledger.content | default('') | b64decode | ssh_ca_proof_problems(ssh_ca_proof_hosts, ssh_ca_proof_max_age_days)) }}
+  run_once: true
+
+- name: The ledger allows the removal
+  ansible.builtin.assert:
+    that: ssh_ca_proof_hosts | length > 0 and ssh_ca_ledger_problems | length == 0
+    fail_msg: >-
+      Plain keys are NOT removed. {{ ssh_ca_ledger_problems | join('; ') }}.
+      Needed: a certificate login newer than {{ ssh_ca_proof_max_age_days }} days for every one of
+      {{ ssh_ca_proof_hosts | join(', ') }}, and a ca_down_drill newer than that (prove-nodes).
+    success_msg: "Proof ledger ok for {{ ssh_ca_proof_hosts | join(', ') }}"
+  run_once: true
+
+- name: The proof is in
+  ansible.builtin.set_fact:
+    ssh_ca_proof_ok: true
+  run_once: true
+
+- name: Remove the listed plain keys (never anything else)
+  ansible.posix.authorized_key:
+    user: "{{ ssh_ca_login_user }}"
+    path: "{{ ssh_ca_removal_target }}"
+    key: "{{ item }}"
+    state: absent
+    exclusive: false
+    manage_dir: false
+  loop: "{{ ssh_ca_plain_keys_to_remove }}"
+  loop_control:
+    label: "{{ item.split() | select('match', '^(ssh|sk|ecdsa)-') | first | default('key') }}"
+  when: ssh_ca_proof_ok | default(false) | bool

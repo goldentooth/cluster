@@ -1,0 +1,39 @@
+- name: Required variables have no default
+  ansible.builtin.assert:
+    that: (lookup('ansible.builtin.vars', item, default='') | string | trim | length) > 0
+    fail_msg: "{{ item }} is required and has no default (see roles/ssh_ca/defaults/main.yml and ansible/README.md)"
+    quiet: true
+  loop:
+    - ssh_ca_url
+    - ssh_ca_root_fingerprint
+    - ssh_ca_user_ca_pubkey
+    - ssh_ca_hosts_jwk_path
+  run_once: true
+
+- name: Required variables are well formed
+  ansible.builtin.assert:
+    that:
+      - ssh_ca_url is match('^https://[^/ ]+')
+      - ssh_ca_root_fingerprint | string is match('^[0-9a-fA-F]{64}$')
+      - ssh_ca_user_ca_pubkey | string is match('^(ssh-|ecdsa-|sk-)')
+      - ssh_ca_user_ca_pubkey | string | trim | split('\n') | length == 1
+      - ssh_ca_login_user | length > 0
+      - ssh_ca_verify_cert_path | length == 0 or (ssh_ca_verify_key_path | length > 0 and ssh_ca_host_ca_pubkey | length > 0)
+    fail_msg: >-
+      ssh_ca_url must be https://..., ssh_ca_root_fingerprint 64 hex, ssh_ca_user_ca_pubkey one public key line;
+      ssh_ca_verify_cert_path needs ssh_ca_verify_key_path and ssh_ca_host_ca_pubkey.
+    quiet: true
+
+- name: This host's architecture has a step build
+  ansible.builtin.assert:
+    that: ansible_facts['architecture'] in ['aarch64', 'x86_64']
+    fail_msg: "no step release for {{ ansible_facts['architecture'] }}"
+    quiet: true
+
+- name: This host is allowed some principals
+  ansible.builtin.assert:
+    that: (ssh_ca_principals_for_nathan | ssh_ca_principals_for(group_names)) | length > 0
+    fail_msg: >-
+      ssh_ca_principals_for_nathan lists no principal for the groups of {{ inventory_hostname }}
+      ({{ group_names | join(', ') }}): the principals file would be empty.
+    quiet: true

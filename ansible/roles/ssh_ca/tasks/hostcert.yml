@@ -1,0 +1,183 @@
+# The host certificate. Signed on the controller (the ssh-hosts JWK never leaves it), installed here.
+# Principals: <host>.<domain> and the address only; the CA's policy refuses bare names.
+# Skipped while a certificate for this key and these names has more than a third of its life left.
+- name: Names the certificate must carry
+  ansible.builtin.set_fact:
+    ssh_ca_host_fqdn: "{{ inventory_hostname }}.{{ ssh_ca_host_domain }}"
+    ssh_ca_host_principals:
+      - "{{ inventory_hostname }}.{{ ssh_ca_host_domain }}"
+      - "{{ ansible_host | default(inventory_hostname) }}"
+
+- name: Host certificate on the node
+  ansible.builtin.stat:
+    path: "{{ ssh_ca_host_cert_path }}"
+  register: ssh_ca_cert_stat
+
+- name: Host public key (the one sshd presents)
+  ansible.builtin.slurp:
+    src: "{{ ssh_ca_host_key_path }}.pub"
+  register: ssh_ca_hostpub_now
+  check_mode: false
+
+- name: Fingerprint of the host key
+  ansible.builtin.command: ssh-keygen -lf {{ ssh_ca_host_key_path }}.pub
+  register: ssh_ca_host_fp
+  changed_when: false
+  check_mode: false
+
+- name: What the existing certificate says
+  ansible.builtin.command: ssh-keygen -L -f {{ ssh_ca_host_cert_path }}
+  register: ssh_ca_cert_info
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: ssh_ca_cert_stat.stat.exists
+
+# Exit codes: 0 = due, 1 = not due; anything else (2 no file, 255 error) is a failure, not an answer.
+- name: Is the existing certificate due (under a third of its life left)
+  ansible.builtin.command: "{{ ssh_ca_step_bin }} ssh needs-renewal {{ ssh_ca_host_cert_path }} --expires-in {{ ssh_ca_host_cert_renew_when }}"
+  register: ssh_ca_cert_due
+  changed_when: false
+  failed_when: ssh_ca_cert_due.rc not in [0, 1]
+  check_mode: false
+  when: ssh_ca_cert_stat.stat.exists and ssh_ca_step_ok
+
+- name: Is a new certificate needed
+  ansible.builtin.set_fact:
+    ssh_ca_cert_needed: >-
+      {{
+        not ssh_ca_cert_stat.stat.exists
+        or ssh_ca_cert_due is skipped
+        or ssh_ca_cert_due.rc == 0
+        or ssh_ca_cert_info.rc != 0
+        or ('Public key: ED25519-CERT ' ~ ssh_ca_host_fp.stdout.split()[1]) not in ssh_ca_cert_info.stdout
+        or (ssh_ca_host_principals | difference(ssh_ca_cert_info.stdout_lines | map('trim') | list) | length > 0)
+      }}
+    ssh_ca_cert_changed: false
+
+- name: Host certificate is current
+  ansible.builtin.debug:
+    msg: "{{ inventory_hostname }}: a valid host certificate with more than a third of its life left; not reissued"
+  when: not ssh_ca_cert_needed
+
+- name: Host certificate would be issued (check mode)
+  ansible.builtin.debug:
+    msg: "would sign a host certificate for {{ ssh_ca_host_principals | join(', ') }} on the controller"
+  when: ssh_ca_cert_needed and ansible_check_mode
+
+- name: Sign and install a host certificate
+  when: ssh_ca_cert_needed and not ansible_check_mode
+  block:
+    - name: The ssh-hosts JWK exists on the controller
+      ansible.builtin.stat:
+        path: "{{ ssh_ca_hosts_jwk_path }}"
+      delegate_to: localhost
+      become: false
+      register: ssh_ca_jwk_stat
+
+    - name: Refuse without the JWK
+      ansible.builtin.assert:
+        that: ssh_ca_jwk_stat.stat.exists
+        fail_msg: "ssh_ca_hosts_jwk_path {{ ssh_ca_hosts_jwk_path }} does not exist on the controller"
+        quiet: true
+
+    - name: Controller work directory
+      ansible.builtin.tempfile:
+        state: directory
+        suffix: .ssh_ca
+      delegate_to: localhost
+      become: false
+      register: ssh_ca_ctl_tmp
+
+    - name: Host public key on the controller
+      ansible.builtin.copy:
+        content: "{{ ssh_ca_hostpub_now.content | b64decode }}"
+        dest: "{{ ssh_ca_ctl_tmp.path }}/ssh_host_ed25519_key.pub"
+        mode: "0600"
+      delegate_to: localhost
+      become: false
+
+    - name: CA root on the controller (pinned by fingerprint)
+      ansible.builtin.command:
+        argv: [step, ca, root, "{{ ssh_ca_ctl_tmp.path }}/root_ca.crt", --ca-url, "{{ ssh_ca_url }}", --fingerprint, "{{ ssh_ca_root_fingerprint }}", --force]
+      delegate_to: localhost
+      become: false
+      changed_when: false
+
+    - name: Token from the ssh-hosts provisioner
+      ansible.builtin.command:
+        argv: >-
+          {{ ['step', 'ca', 'token', ssh_ca_host_fqdn, '--ssh', '--host']
+             + (ssh_ca_host_principals | map('regex_replace', '^', '--principal=') | list)
+             + ['--issuer', ssh_ca_hosts_provisioner, '--key', ssh_ca_hosts_jwk_path,
+                '--ca-url', ssh_ca_url, '--root', ssh_ca_ctl_tmp.path ~ '/root_ca.crt']
+             + (['--provisioner-password-file', ssh_ca_hosts_jwk_password_file] if ssh_ca_hosts_jwk_password_file | length > 0 else []) }}
+      delegate_to: localhost
+      become: false
+      register: ssh_ca_token
+      changed_when: false
+      no_log: true
+
+    - name: Sign the host certificate
+      ansible.builtin.command:
+        argv:
+          - step
+          - ssh
+          - certificate
+          - "{{ ssh_ca_host_fqdn }}"
+          - "{{ ssh_ca_ctl_tmp.path }}/ssh_host_ed25519_key.pub"
+          - --host
+          - --sign
+          - --force
+          - --token
+          - "{{ ssh_ca_token.stdout | trim }}"
+          - --ca-url
+          - "{{ ssh_ca_url }}"
+          - --root
+          - "{{ ssh_ca_ctl_tmp.path }}/root_ca.crt"
+      delegate_to: localhost
+      become: false
+      changed_when: true
+      no_log: true
+
+    - name: What was signed
+      ansible.builtin.command: ssh-keygen -L -f {{ ssh_ca_ctl_tmp.path }}/ssh_host_ed25519_key-cert.pub
+      delegate_to: localhost
+      become: false
+      register: ssh_ca_signed
+      changed_when: false
+
+    - name: The certificate is a host certificate for our key and names
+      ansible.builtin.assert:
+        that:
+          - "'host certificate' in ssh_ca_signed.stdout"
+          - "('Public key: ED25519-CERT ' ~ ssh_ca_host_fp.stdout.split()[1]) in ssh_ca_signed.stdout"
+          - ssh_ca_host_principals | difference(ssh_ca_signed.stdout_lines | map('trim') | list) | length == 0
+        fail_msg: "the CA signed something other than a host certificate for {{ ssh_ca_host_principals | join(', ') }}"
+        quiet: true
+
+    - name: Read the certificate
+      ansible.builtin.slurp:
+        src: "{{ ssh_ca_ctl_tmp.path }}/ssh_host_ed25519_key-cert.pub"
+      delegate_to: localhost
+      become: false
+      register: ssh_ca_signed_cert
+
+    - name: Install the host certificate
+      ansible.builtin.copy:
+        content: "{{ ssh_ca_signed_cert.content | b64decode }}"
+        dest: "{{ ssh_ca_host_cert_path }}"
+        mode: "0644"
+      register: ssh_ca_cert_install
+
+    - name: Remember that sshd must re-read it
+      ansible.builtin.set_fact:
+        ssh_ca_cert_changed: "{{ ssh_ca_cert_install is changed }}"
+  always:
+    - name: Remove the controller work directory
+      ansible.builtin.file:
+        path: "{{ ssh_ca_ctl_tmp.path }}"
+        state: absent
+      delegate_to: localhost
+      become: false
+      when: (ssh_ca_ctl_tmp | default({})).path is defined

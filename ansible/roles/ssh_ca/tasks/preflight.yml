@@ -1,0 +1,63 @@
+# Read-only. Refuses when the change could lock anyone out, or is not additive.
+- name: Source address of this session
+  ansible.builtin.command: printenv SSH_CONNECTION
+  become: false
+  register: ssh_ca_conn
+  changed_when: false
+  failed_when: ssh_ca_conn.rc not in [0, 1]
+  check_mode: false
+
+- name: Accepted ssh logins of the last 30 days (user and source)
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      log=$(journalctl -q -t sshd -t sshd-session --since "30 days ago" --no-pager) || exit 1
+      printf '%s\n' "$log" | sed -n 's/.*Accepted [^ ]* for \([^ ]*\) from \([^ ]*\) .*/\1 \2/p' | sort -u
+    executable: /bin/bash
+  register: ssh_ca_logins
+  changed_when: false
+  check_mode: false
+
+- name: Host ed25519 public key
+  ansible.builtin.slurp:
+    src: "{{ ssh_ca_host_key_path }}.pub"
+  register: ssh_ca_hostpub
+  failed_when: false
+  check_mode: false
+
+- name: The plain-key login path
+  ansible.builtin.slurp:
+    src: "{{ ssh_ca_authorized_keys_path }}"
+  register: ssh_ca_ak
+  failed_when: false
+  check_mode: false
+
+- name: The CA is reachable from the node
+  ansible.builtin.wait_for:
+    host: "{{ ssh_ca_url | urlsplit('hostname') }}"
+    port: "{{ ssh_ca_url | urlsplit('port') | default(443, true) }}"
+    timeout: 10
+  register: ssh_ca_ca_reach
+  failed_when: false
+
+- name: Collect the problems
+  ansible.builtin.set_fact:
+    ssh_ca_preflight_problems: >-
+      {{
+        ([] if (ssh_ca_conn.stdout.split() | first | default('')) | ssh_ca_addr_allowed(ssh_ca_allowed_sources)
+         else ['this session comes from ' ~ (ssh_ca_conn.stdout.split() | first | default('an unknown address'))
+               ~ ', which is not in ssh_ca_allowed_sources (the AllowUsers of ssh_ca_lockdown)'])
+        + (ssh_ca_logins.stdout | ssh_ca_login_problems(ssh_ca_allowed_sources, ssh_ca_login_user))
+        + ([] if (ssh_ca_hostpub.content | default('') | b64decode) is match('^ssh-ed25519 ')
+           else [ssh_ca_host_key_path ~ '.pub is missing or not an ed25519 key'])
+        + ([] if (ssh_ca_ak.content | default('') | b64decode).splitlines() | reject('match', '^\s*(#|$)') | list | length > 0
+           else [ssh_ca_authorized_keys_path ~ ' has no keys: no plain-key login path would remain, so the change would not be additive'])
+        + ([] if ssh_ca_ca_reach is not failed
+           else ['the CA at ' ~ ssh_ca_url ~ ' is not reachable from the node'])
+      }}
+
+- name: Preflight
+  ansible.builtin.assert:
+    that: ssh_ca_preflight_problems | length == 0
+    fail_msg: "Preflight on {{ inventory_hostname }} refuses: {{ ssh_ca_preflight_problems | join('; ') }}"
+    success_msg: "Preflight ok on {{ inventory_hostname }}"

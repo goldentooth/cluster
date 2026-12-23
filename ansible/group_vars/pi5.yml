@@ -1,0 +1,2 @@
+# role ssh_ca: attended, only ever run through the `ssh_ca` tag (README: SSH certificates)
+ssh_ca_enabled: true

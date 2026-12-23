@@ -1,0 +1,4 @@
+# Only the ssh_ca role's break-glass and plain-key removal tasks use a collection (loaded when they run, so a
+# plain site.yml run and --syntax-check do not need it).
+collections:
+  - name: ansible.posix

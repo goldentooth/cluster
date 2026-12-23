@@ -296,6 +296,8 @@ if [ "$MODE" = check ]; then do_check; exit $?; fi
 [ -n "$YES_NODE" ] || die "$MODE needs --yes-node <hostname>"
 _me=$("$HOSTNAME_BIN" -s)
 [ "$YES_NODE" = "$_me" ] || die "--yes-node $YES_NODE does not match this host ($_me)"
+# every mount guard below reads the mount table; without it they would all pass and rm could cross a mount
+[ -r "$MOUNTS" ] || die "cannot read $MOUNTS; refusing (the mount checks depend on it)"
 if [ "$MODE" != cilium-cleanup ]; then check_data_dir; fi
 
 if [ "$MODE" != cilium-cleanup ] && [ -f "$CONFIG" ] && grep -Eq '^cluster-init:[[:space:]]*"?true' "$CONFIG" \

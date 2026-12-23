@@ -626,3 +626,10 @@ def test_no_null_guard_on_root():
     r = subprocess.run(["sh", "-c", 'ROOT=; x="${ROOT:?}/etc"; echo reached'], capture_output=True, text=True)
     assert "reached" not in r.stdout   # why the form above is wrong for an empty ROOT
 
+
+def test_unreadable_mount_table_refuses_before_anything(node):
+    server(node)
+    (node.root / "proc/self/mounts").unlink()
+    r = node.run("uninstall", "--yes-node", "node1", "--i-removed-the-member")
+    assert r.returncode == 2 and "mount" in r.stderr
+    assert node.calls() == [] and (node.root / "var/lib/rancher/k3s/server/db/etcd/member").exists()

@@ -1,0 +1,9 @@
+[Unit]
+Description=Renew this host's SSH certificate (step-ca sshpop)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+StateDirectory=ssh-host-cert-renew
+ExecStart=/usr/local/sbin/ssh-host-cert-renew.sh

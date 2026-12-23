@@ -1,0 +1,10 @@
+#!/bin/sh
+# ansible role ssh_ca: put the previous sshd drop-in back (run by the 5-minute revert timer, or by the role on a failed check).
+# Absent previous = there was none: the drop-in is removed.
+set -eu
+conf={{ ssh_ca_dropin_path }}
+prev={{ ssh_ca_backup_dir }}/10-ssh-ca.conf.prev
+if [ -f "$prev" ]; then cp -p "$prev" "$conf"; else rm -f "$conf"; fi
+sshd -t
+systemctl reload {{ ssh_ca_ssh_service }}
+echo "ssh_ca: previous sshd drop-in restored"

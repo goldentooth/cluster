@@ -1,0 +1,28 @@
+# ansible role ssh_ca (goldentooth/cluster). SSH certificates from the SSH-only step-ca
+# (small-council infra/ssh-ca/agents/README.md). A drop-in, never sshd_config itself; sshd keeps the
+# first value it reads and the main file includes this directory at the top.
+#
+# ADDITIVE: plain-key logins (authorized_keys) keep working exactly as before.
+
+# Host certificate (renewed by ssh-host-cert-renew.timer through sshpop).
+HostCertificate {{ ssh_ca_host_cert_path }}
+
+# User certificates signed by the CA's user key, for the principals listed per user.
+# No file for a user = no certificate logins for that user.
+TrustedUserCAKeys {{ ssh_ca_user_ca_path }}
+AuthorizedPrincipalsFile {{ ssh_ca_principals_dir }}/%u
+
+# Log the certificate's key id and the principal that matched.
+LogLevel VERBOSE
+
+# Expose how the login was authenticated ($SSH_USER_AUTH), so prove-nodes can tell certificate logins from plain-key ones.
+ExposeAuthInfo yes
+{% if ssh_ca_lockdown | bool %}
+
+# Lockdown (ssh_ca_lockdown): authorized_keys keeps working, passwords do not.
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+AllowUsers {% for src in ssh_ca_allowed_sources %}{{ ssh_ca_login_user }}@{{ src }}{{ ' ' if not loop.last }}{% endfor %}
+
+{% endif %}

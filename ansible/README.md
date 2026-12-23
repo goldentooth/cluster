@@ -5,6 +5,22 @@ Host configuration for the Ubuntu nodes, the start of the move off Talos (small-
     cd ansible && ansible-playbook site.yml            # all
     ansible-playbook site.yml --limit manderly         # one node first
 
+## Running from lefford
+
+The `council` user on lefford (the machine the agents run on) has no macOS keychain and no Vaultwarden session, so the two lookups in `group_vars` cannot run there: the ntfy topic (`group_vars/all.yml`, a keychain read) and the k3s join token (`group_vars/k3s.yml`, a Vaultwarden read). Both are given as extra variables instead, from a private file kept outside every repo:
+
+    # ~/.config/goldentooth/ansible-secrets.yml (mode 0600; never committed or printed)
+    k3s_token: "..."
+    ntfy_topic: "..."
+
+    cd ansible
+    ansible-playbook site.yml --check --limit dalt,harlton,jast -e @~/.config/goldentooth/ansible-secrets.yml   # look first
+    ansible-playbook site.yml --limit dalt,harlton,jast -e @~/.config/goldentooth/ansible-secrets.yml
+
+Extra variables beat `group_vars`, so the lookups are never evaluated. Ansible is installed per user (`~/.local/bin`), and the nodes accept the `council` user's own SSH key for their `nathan` account (the inventory's `ansible_user`); the key works only from lefford. A `--check` run of the k3s role against a healthy cluster reports `changed=0`. A `--limit` is a habit worth keeping: `site.yml` reaches every node group.
+
+Each live run still needs a change record first (small-council `infra/changes`). SSH certificates from step-ca are meant to replace that key later.
+
 ## Roles
 
 - **watchdog**: systemd pets the SoC watchdog (`RuntimeWatchdogSec`/`RebootWatchdogSec` 15 s, the BCM2835 ceiling), so a kernel hang or a stalled reboot resets the board by itself. Proven Dec 22 on manderly: a forced kernel crash, back Ready 68 s later.

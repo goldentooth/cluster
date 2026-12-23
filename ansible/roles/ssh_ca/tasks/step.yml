@@ -1,4 +1,5 @@
-# The step CLI (pinned, checksum from the release's checksums.txt), the CA root, the user CA key, the principals file.
+# The step CLI (pinned version and sha256 in defaults, also checked against the release's checksums.txt), the CA root,
+# the user CA key, the principals file.
 - name: Step binary
   ansible.builtin.stat:
     path: "{{ ssh_ca_step_bin }}"
@@ -25,8 +26,15 @@
   vars:
     ssh_ca_step_arch: "{{ {'aarch64': 'arm64', 'x86_64': 'amd64'}[ansible_facts['architecture']] }}"
     ssh_ca_step_file: "step_linux_{{ ssh_ca_step_version }}_{{ ssh_ca_step_arch }}.tar.gz"
-    ssh_ca_step_base: "https://github.com/smallstep/cli/releases/download/v{{ ssh_ca_step_version }}"
+    ssh_ca_step_base: "{{ ssh_ca_step_base_url }}"
+    ssh_ca_step_pinned: "{{ (ssh_ca_step_sha256 | default({})).get(ssh_ca_step_version, {}).get(ssh_ca_step_arch, '') }}"
   block:
+    - name: This step version and architecture have a pinned sha256
+      ansible.builtin.assert:
+        that: ssh_ca_step_pinned is match('^[0-9a-f]{64}$')
+        fail_msg: "ssh_ca_step_sha256 has no pin for step {{ ssh_ca_step_version }} {{ ssh_ca_step_arch }} (defaults/main.yml)"
+        quiet: true
+
     - name: Work directory
       ansible.builtin.tempfile:
         state: directory
@@ -48,19 +56,23 @@
       ansible.builtin.set_fact:
         ssh_ca_step_sha: >-
           {{ ssh_ca_step_sums.content | b64decode
-             | regex_search('(?m)^([0-9a-f]{64})\\s+' ~ (ssh_ca_step_file | regex_escape) ~ '$', '\\1') | first | default('') }}
+             | regex_findall('(?m)^([0-9a-f]{64}) +' ~ (ssh_ca_step_file | regex_escape) ~ '$') | first | default('') }}
 
     - name: Refuse without a checksum
       ansible.builtin.assert:
-        that: ssh_ca_step_sha | length == 64
-        fail_msg: "checksums.txt of step {{ ssh_ca_step_version }} does not list {{ ssh_ca_step_file }}"
+        that:
+          - ssh_ca_step_sha | length == 64
+          - ssh_ca_step_sha == ssh_ca_step_pinned
+        fail_msg: >-
+          checksums.txt of step {{ ssh_ca_step_version }} lists {{ ssh_ca_step_file }} as '{{ ssh_ca_step_sha }}',
+          the pin in ssh_ca_step_sha256 is '{{ ssh_ca_step_pinned }}': refusing
         quiet: true
 
     - name: Download the tarball (checksum-verified)
       ansible.builtin.get_url:
         url: "{{ ssh_ca_step_base }}/{{ ssh_ca_step_file }}"
         dest: "{{ ssh_ca_step_tmp.path }}/{{ ssh_ca_step_file }}"
-        checksum: "sha256:{{ ssh_ca_step_sha }}"
+        checksum: "sha256:{{ ssh_ca_step_pinned }}"
         mode: "0644"
 
     - name: Unpack
@@ -82,15 +94,33 @@
         src: "{{ (ssh_ca_step_found.files | map(attribute='path') | select('match', '.*/bin/step$') | list | first) }}"
         dest: "{{ ssh_ca_step_bin }}"
         remote_src: true
-        owner: root
-        group: root
+        owner: "{{ ssh_ca_owner }}"
+        group: "{{ ssh_ca_group }}"
         mode: "0755"
+
+    - name: Step version after the install
+      ansible.builtin.command: "{{ ssh_ca_step_bin }} version"
+      register: ssh_ca_step_ver_after
+      changed_when: false
   always:
     - name: Remove the work directory
       ansible.builtin.file:
         path: "{{ ssh_ca_step_tmp.path }}"
         state: absent
       when: (ssh_ca_step_tmp | default({})).path is defined
+
+# Not inside the block above: its `when` would see the new value and skip the rest of the block (and its cleanup).
+- name: The pinned step is installed now
+  ansible.builtin.set_fact:
+    ssh_ca_step_ok: "{{ ('CLI/' ~ ssh_ca_step_version ~ ' ') in ssh_ca_step_ver_after.stdout }}"
+  when: ssh_ca_step_ver_after is defined and ssh_ca_step_ver_after.stdout is defined
+
+- name: The installed step is the pinned version
+  ansible.builtin.assert:
+    that: ssh_ca_step_ok
+    fail_msg: "{{ ssh_ca_step_bin }} is not step {{ ssh_ca_step_version }} after the install"
+    quiet: true
+  when: not ansible_check_mode
 
 - name: /etc/step and the principals directory
   ansible.builtin.file:
@@ -138,14 +168,14 @@
   ansible.builtin.copy:
     content: "{{ ssh_ca_user_ca_pubkey | trim }}\n"
     dest: "{{ ssh_ca_user_ca_path }}"
-    owner: root
-    group: root
+    owner: "{{ ssh_ca_owner }}"
+    group: "{{ ssh_ca_group }}"
     mode: "0644"
 
 - name: Principals file (only the principals allowed on this host's groups)
   ansible.builtin.template:
     src: auth_principals.j2
     dest: "{{ ssh_ca_principals_dir }}/{{ ssh_ca_login_user }}"
-    owner: root
-    group: root
+    owner: "{{ ssh_ca_owner }}"
+    group: "{{ ssh_ca_group }}"
     mode: "0644"

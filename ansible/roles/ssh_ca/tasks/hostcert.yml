@@ -33,6 +33,15 @@
   check_mode: false
   when: ssh_ca_cert_stat.stat.exists
 
+- name: Fingerprint of the host CA the certificate must be signed by
+  ansible.builtin.command: ssh-keygen -lf /dev/stdin
+  args:
+    stdin: "{{ ssh_ca_host_ca_pubkey | trim }}"
+  register: ssh_ca_host_ca_fp
+  changed_when: false
+  check_mode: false
+  when: ssh_ca_host_ca_pubkey | length > 0
+
 # Exit codes: 0 = due, 1 = not due; anything else (2 no file, 255 error) is a failure, not an answer.
 - name: Is the existing certificate due (under a third of its life left)
   ansible.builtin.command: "{{ ssh_ca_step_bin }} ssh needs-renewal {{ ssh_ca_host_cert_path }} --expires-in {{ ssh_ca_host_cert_renew_when }}"
@@ -51,6 +60,9 @@
         or ssh_ca_cert_due.rc == 0
         or ssh_ca_cert_info.rc != 0
         or ('Public key: ED25519-CERT ' ~ ssh_ca_host_fp.stdout.split()[1]) not in ssh_ca_cert_info.stdout
+        or (ssh_ca_host_ca_pubkey | length > 0
+            and (' ' ~ ssh_ca_host_ca_fp.stdout.split()[1] ~ ' ')
+                not in (ssh_ca_cert_info.stdout_lines | select('search', 'Signing CA:') | join(' ')) ~ ' ')
         or (ssh_ca_host_principals | difference(ssh_ca_cert_info.stdout_lines | map('trim') | list) | length > 0)
       }}
     ssh_ca_cert_changed: false
@@ -81,6 +93,40 @@
         fail_msg: "ssh_ca_hosts_jwk_path {{ ssh_ca_hosts_jwk_path }} does not exist on the controller"
         quiet: true
 
+    # An encrypted JWK (a JWE: "protected", "ciphertext") makes `step ca token` ask for the password on the tty
+    # in the middle of the run. Decide before, from the file, and never let it ask.
+    - name: Is the ssh-hosts JWK encrypted
+      ansible.builtin.command:
+        argv: [grep, -q, -e, '"ciphertext"', -e, '"protected"', "{{ ssh_ca_hosts_jwk_path }}"]
+      delegate_to: localhost
+      become: false
+      register: ssh_ca_jwk_encrypted
+      changed_when: false
+      failed_when: ssh_ca_jwk_encrypted.rc not in [0, 1]
+      check_mode: false
+
+    - name: An encrypted JWK has its password file
+      ansible.builtin.stat:
+        path: "{{ ssh_ca_hosts_jwk_password_file }}"
+      delegate_to: localhost
+      become: false
+      register: ssh_ca_jwk_pw_stat
+      when: ssh_ca_hosts_jwk_password_file | length > 0
+
+    - name: Refuse a password prompt
+      ansible.builtin.assert:
+        that:
+          - ssh_ca_jwk_encrypted.rc == 1 or ssh_ca_hosts_jwk_password_file | length > 0
+          - ssh_ca_hosts_jwk_password_file | length == 0 or ssh_ca_jwk_pw_stat.stat.exists
+        fail_msg: >-
+          {{ ssh_ca_hosts_jwk_path }} is encrypted and
+          {{ 'ssh_ca_hosts_jwk_password_file ' ~ ssh_ca_hosts_jwk_password_file ~ ' does not exist on the controller'
+             if ssh_ca_hosts_jwk_password_file | length > 0
+             else 'ssh_ca_hosts_jwk_password_file is not set' }}:
+          step would stop and ask for the password in the middle of the run. Set ssh_ca_hosts_jwk_password_file
+          (a file on the controller holding the password).
+        quiet: true
+
     - name: Controller work directory
       ansible.builtin.tempfile:
         state: directory
@@ -89,13 +135,11 @@
       become: false
       register: ssh_ca_ctl_tmp
 
-    - name: Host public key on the controller
-      ansible.builtin.copy:
-        content: "{{ ssh_ca_hostpub_now.content | b64decode }}"
-        dest: "{{ ssh_ca_ctl_tmp.path }}/ssh_host_ed25519_key.pub"
-        mode: "0600"
-      delegate_to: localhost
-      become: false
+    - name: The host key is the ed25519 key the certificate line is built for
+      ansible.builtin.assert:
+        that: (ssh_ca_hostpub_now.content | b64decode) is match('^ssh-ed25519 [A-Za-z0-9+/=]+')
+        fail_msg: "{{ ssh_ca_host_key_path }}.pub is not an ed25519 public key"
+        quiet: true
 
     - name: CA root on the controller (pinned by fingerprint)
       ansible.builtin.command:
@@ -118,26 +162,52 @@
       changed_when: false
       no_log: true
 
-    - name: Sign the host certificate
-      ansible.builtin.command:
-        argv:
-          - step
-          - ssh
-          - certificate
-          - "{{ ssh_ca_host_fqdn }}"
-          - "{{ ssh_ca_ctl_tmp.path }}/ssh_host_ed25519_key.pub"
-          - --host
-          - --sign
-          - --force
-          - --token
-          - "{{ ssh_ca_token.stdout | trim }}"
-          - --ca-url
-          - "{{ ssh_ca_url }}"
-          - --root
-          - "{{ ssh_ca_ctl_tmp.path }}/root_ca.crt"
+    # The CA's own API instead of `step ssh certificate --token <JWT>`: a token on a command line can be read by
+    # any local user from /proc and redeemed first (with their key: a host certificate for our names). Here the token
+    # only ever travels in the request body, over TLS pinned to the root fetched above.
+    # Request: SSHSignRequest of smallstep/certificates api/ssh.go (publicKey = base64 of the wire-format key = the
+    # second field of the .pub line; ott = the token). The CA picks the validity (30 days) and checks its policy.
+    - name: Sign the host certificate (POST /1.0/ssh/sign)
+      ansible.builtin.uri:
+        url: "{{ ssh_ca_url | regex_replace('/+$', '') }}/1.0/ssh/sign"
+        method: POST
+        ca_path: "{{ ssh_ca_ctl_tmp.path }}/root_ca.crt"
+        validate_certs: true
+        body_format: json
+        body:
+          publicKey: "{{ (ssh_ca_hostpub_now.content | b64decode).split()[1] }}"
+          ott: "{{ ssh_ca_token.stdout | trim }}"
+          certType: host
+          keyID: "{{ ssh_ca_host_fqdn }}"
+          principals: "{{ ssh_ca_host_principals }}"
+        return_content: true
+        status_code: [200, 201]
+        timeout: 30
       delegate_to: localhost
       become: false
-      changed_when: true
+      register: ssh_ca_sign_resp
+      failed_when: false
+      changed_when: false
+      no_log: true
+
+    - name: The CA signed
+      ansible.builtin.assert:
+        that:
+          - ssh_ca_sign_resp.status | default(-1) in [200, 201]
+          - ssh_ca_sign_resp.json is defined and (ssh_ca_sign_resp.json.crt | default('')) is match('^[A-Za-z0-9+/=]{100,}$')
+        fail_msg: >-
+          the CA at {{ ssh_ca_url }} did not sign (HTTP {{ ssh_ca_sign_resp.status | default('none') }}):
+          {{ ssh_ca_sign_resp.json.message | default(ssh_ca_sign_resp.msg | default('no message')) if ssh_ca_sign_resp.json is defined
+             else ssh_ca_sign_resp.msg | default('no message') }}
+        quiet: true
+
+    - name: The certificate as an OpenSSH line
+      ansible.builtin.copy:
+        content: "ssh-ed25519-cert-v01@openssh.com {{ ssh_ca_sign_resp.json.crt }} {{ ssh_ca_host_fqdn }}\n"
+        dest: "{{ ssh_ca_ctl_tmp.path }}/ssh_host_ed25519_key-cert.pub"
+        mode: "0600"
+      delegate_to: localhost
+      become: false
       no_log: true
 
     - name: What was signed

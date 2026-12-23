@@ -20,17 +20,35 @@
     quiet: true
 
 # A freshly netbooted Pi 4 runs unattended-upgrades on first boot: ~180 packages one dpkg run at a time,
-# about two hours on SD (seen Dec 23 on harlton and jast), holding the dpkg lock throughout. Stop it; it
-# exits cleanly between packages and the next daily run picks up the rest.
+# about two hours on SD (seen Dec 23 on harlton and jast), holding the dpkg lock throughout. The script
+# stops apt-daily(-upgrade).service (timers stay), SIGTERMs the unattended-upgrade process (it finishes its
+# current dpkg run, ~20 s, then stops; the next daily run picks up the rest), waits for the dpkg lock, and
+# repairs an interrupted dpkg. It prints stopped / repaired / "nothing to stop"; fails rather than SIGKILL.
 - name: Stop a running unattended-upgrade
-  ansible.builtin.shell: |
-    u='^/usr/bin/python3 /usr/bin/unattended-upgrade$'
-    pgrep -f "$u" >/dev/null || exit 0
-    pkill -TERM -f "$u"
-    for i in $(seq 120); do pgrep -f "$u" >/dev/null || { echo stopped; exit 0; }; sleep 5; done
-    exit 1
+  ansible.builtin.script: stop-unattended-upgrade.sh
+  environment:
+    GT_UU_WAIT: "{{ k3s_uu_stop_wait }}"
   register: k3s_uu
-  changed_when: "'stopped' in k3s_uu.stdout"
+  changed_when: "'stopped' in k3s_uu.stdout_lines or 'repaired' in k3s_uu.stdout_lines"
+
+# Optional: one upgrade now instead of the daily runs later (6-8 min on a Pi 4 SD). No reboot here.
+- name: One apt-get upgrade before the join
+  when: k3s_prejoin_upgrade | bool
+  ansible.builtin.command: apt-get -y -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=300 upgrade
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  register: k3s_upgrade
+  changed_when: "' 0 upgraded,' not in k3s_upgrade.stdout"
+
+- name: Reboot required after the upgrade?
+  when: k3s_prejoin_upgrade | bool
+  ansible.builtin.stat: {path: /var/run/reboot-required}
+  register: k3s_reboot_required
+
+- name: Say so (the role does not reboot)
+  when: k3s_prejoin_upgrade | bool and k3s_reboot_required.stat.exists
+  ansible.builtin.debug:
+    msg: "{{ inventory_hostname }}: /var/run/reboot-required exists; reboot it before relying on it (not done here)"
 
 # Short lock holds (the daily apt jobs) still happen; retry through them.
 - name: Packages

@@ -65,6 +65,7 @@ PURGE_NOT_BEFORE = datetime.date(2026, 12, 30)
 
 SPACE_FACTOR = 1.3
 CHANGE_RE = re.compile(r"^chg-\d{8}-\d{4}-[0-9a-f]{4}$")
+SSH_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 
 # source root -> directories directly under it whose children are the units
 # (the local-path provisioner's PVC dirs on the NVMe live one level down).
@@ -852,6 +853,9 @@ def main(argv=None, today=None):
             raise Refuse("run as root (ownership must be preserved); --allow-nonroot is for tests")
         if a.verify_only and not a.go:
             raise Refuse("--verify-only needs --go")
+        if a.ssh_user is not None and not SSH_USER_RE.match(a.ssh_user):
+            # it becomes USER@node, ssh's own argument: "-oProxyCommand=..." would be read as an option
+            raise Refuse(f"--ssh-user {a.ssh_user!r} is not a plain user name")
         if not a.restore_plan:
             if not a.ssh_known_hosts:
                 raise Refuse("--ssh-known-hosts PATH (a dedicated known_hosts file) is required")

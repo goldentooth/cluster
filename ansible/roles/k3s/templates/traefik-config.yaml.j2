@@ -1,0 +1,13 @@
+# managed by ansible (goldentooth/cluster roles/k3s). k3s applies files in server/manifests on start and on change.
+# Stock k3s Traefik, configured the k3s way (HelmChartConfig): its LoadBalancer Service gets a fixed address
+# from the kube-vip pool, answered by the holder of plndr-svcs-lock, so it fails over between servers.
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+  name: traefik
+  namespace: kube-system
+spec:
+  valuesContent: |-
+    service:
+      annotations:
+        kube-vip.io/loadbalancerIPs: "{{ k3s_traefik_lb_ip }}"

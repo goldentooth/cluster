@@ -13,11 +13,15 @@ all:
     pi4:
       hosts:
         dalt: {ansible_host: 10.4.0.13}
+        harlton: {ansible_host: 10.4.0.17}
+        jast: {ansible_host: 10.4.0.19}
     # new cluster (plans/goldentooth-k3s-step4.md). Seed servers on Pi 4s; Pi 5s replace them in 4.4.
     k3s_servers:
       vars: {k3s_role: server}
       hosts:
         dalt: {k3s_cluster_init: true}
+        harlton:
+        jast:
     k3s_agents:
       vars: {k3s_role: agent}
       hosts: {}

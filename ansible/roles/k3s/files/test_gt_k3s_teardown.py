@@ -615,3 +615,14 @@ def test_mount_prefix_is_anchored(node):
     assert node.run("kill", "--yes-node", "node1").returncode == 0
     um = sorted(c for c in node.calls() if c.startswith("umount"))
     assert um == ["umount /run/k3s/a", "umount /run/netns/cni-abc"]
+
+
+def test_no_null_guard_on_root():
+    # In production ROOT is empty; "${ROOT:?}" then aborts dash ("parameter not set or null") at the first rm,
+    # so uninstall and cilium-cleanup stopped half-way on a real node while every ROOT=tmp test passed.
+    import re
+    src = SCRIPT.read_text()
+    assert not re.search(r"\$\{(ROOT|DATA):\?", src)
+    r = subprocess.run(["sh", "-c", 'ROOT=; x="${ROOT:?}/etc"; echo reached'], capture_output=True, text=True)
+    assert "reached" not in r.stdout   # why the form above is wrong for an empty ROOT
+

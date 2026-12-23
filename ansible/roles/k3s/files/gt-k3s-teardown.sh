@@ -135,7 +135,7 @@ do_unmount_and_remove() {
     _n=$((_n + 1))
   done
   [ -z "$(mounts_under "$1")" ] || die "still mounted under $1, removing nothing"
-  printf '%s\n' "$_list" | sort -u | while IFS= read -r _m; do rm -rf --one-file-system "${ROOT:?}$_m"; done
+  printf '%s\n' "$_list" | sort -u | while IFS= read -r _m; do rm -rf --one-file-system "$ROOT$_m"; done
 }
 
 # [killall] getshims: pids of containerd shims that belong to this data dir
@@ -195,7 +195,7 @@ do_kill() {
   # [killall] delete the CNI network namespaces
   "$IP" netns show 2>/dev/null | awk '/cni-/ { print $1 }' | while read -r _ns; do "$IP" netns delete "$_ns"; done
   remove_interfaces
-  [ "$WIPE_KUBELET" = 1 ] && rm -rf --one-file-system "${ROOT:?}/var/lib/cni"
+  [ "$WIPE_KUBELET" = 1 ] && rm -rf --one-file-system "$ROOT/var/lib/cni"
   filter_rules "$IPTABLES_SAVE" "$IPTABLES_RESTORE" 'KUBE-|CNI-|cali:|flannel'
   filter_rules "$IP6TABLES_SAVE" "$IP6TABLES_RESTORE" 'KUBE-|CNI-|cali:|flannel'
   return 0
@@ -212,18 +212,18 @@ do_uninstall() {
     if [ -e "$ROOT/etc/systemd/system/$_u.service" ]; then
       "$SYSTEMCTL" disable "$_u"
       "$SYSTEMCTL" reset-failed "$_u" 2>/dev/null
-      rm -f "${ROOT:?}/etc/systemd/system/$_u.service"
+      rm -f "$ROOT/etc/systemd/system/$_u.service"
     fi
   done
   "$SYSTEMCTL" daemon-reload
   # [uninstall] config, token, node password, data dir (rm -rf --one-file-system only after the mount re-check above)
-  rm -rf --one-file-system "${ROOT:?}/etc/rancher/k3s" "${ROOT:?}/etc/rancher/node" "${DATA:?}"
-  if [ "$WIPE_KUBELET" = 1 ]; then rm -rf --one-file-system "${ROOT:?}/var/lib/kubelet" "${ROOT:?}/var/lib/cni"; fi
+  rm -rf --one-file-system "$ROOT/etc/rancher/k3s" "$ROOT/etc/rancher/node" "$DATA"
+  if [ "$WIPE_KUBELET" = 1 ]; then rm -rf --one-file-system "$ROOT/var/lib/kubelet" "$ROOT/var/lib/cni"; fi
   if [ "$REMOVE_BIN" = 1 ]; then
     for _b in kubectl crictl ctr; do
-      [ -L "$ROOT/usr/local/bin/$_b" ] && rm -f "${ROOT:?}/usr/local/bin/$_b"
+      [ -L "$ROOT/usr/local/bin/$_b" ] && rm -f "$ROOT/usr/local/bin/$_b"
     done
-    rm -f "${ROOT:?}/usr/local/bin/k3s"
+    rm -f "$ROOT/usr/local/bin/k3s"
   fi
   return 0
 }
@@ -253,7 +253,7 @@ do_cilium_cleanup() {
   filter_rules "$IPTABLES_SAVE" "$IPTABLES_RESTORE" '[Cc][Ii][Ll][Ii][Uu][Mm]'
   filter_rules "$IP6TABLES_SAVE" "$IP6TABLES_RESTORE" '[Cc][Ii][Ll][Ii][Uu][Mm]'
   # pinned BPF (unlinking a pin detaches its program/link)
-  rm -rf --one-file-system "${ROOT:?}/sys/fs/bpf/tc" "${ROOT:?}/sys/fs/bpf/cilium"
+  rm -rf --one-file-system "$ROOT/sys/fs/bpf/tc" "$ROOT/sys/fs/bpf/cilium"
   # cgroup2 mount only if it is Cilium's own
   do_unmount_and_remove /run/cilium/cgroupv2
   return 0

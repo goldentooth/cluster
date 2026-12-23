@@ -297,3 +297,17 @@ def test_role_passes_wait_from_variable():
     task = _stop_task()
     assert task["environment"]["GT_UU_WAIT"] == "{{ k3s_uu_stop_wait }}"
     assert task["register"] == "k3s_uu"
+
+
+@pytest.mark.parametrize("stdout,expected", [
+    ("Reading package lists...\nCalculating upgrade...\n0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n", False),
+    ("0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.", False),
+    ("Calculating upgrade...\n12 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n", True),
+    ("Calculating upgrade...\n10 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n", True),
+])
+def test_prejoin_upgrade_changed_when_reads_apts_summary(stdout, expected):
+    jinja2 = pytest.importorskip("jinja2")
+    yaml = pytest.importorskip("yaml")
+    tasks = yaml.safe_load((Path(__file__).parent.parent / "tasks" / "main.yml").read_text())
+    expr = next(t for t in tasks if t.get("name") == "One apt-get upgrade before the join")["changed_when"]
+    assert bool(jinja2.Environment().compile_expression(expr)(k3s_upgrade={"stdout": stdout})) is expected

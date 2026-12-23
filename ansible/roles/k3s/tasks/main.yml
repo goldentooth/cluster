@@ -38,7 +38,8 @@
   environment:
     DEBIAN_FRONTEND: noninteractive
   register: k3s_upgrade
-  changed_when: "' 0 upgraded,' not in k3s_upgrade.stdout"
+  # apt prints "0 upgraded, ..." at the start of a line, so match it there
+  changed_when: "'\n0 upgraded,' not in ('\n' ~ k3s_upgrade.stdout)"
 
 - name: Reboot required after the upgrade?
   when: k3s_prejoin_upgrade | bool

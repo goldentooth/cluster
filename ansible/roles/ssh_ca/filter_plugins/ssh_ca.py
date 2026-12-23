@@ -1,8 +1,12 @@
 """Filters for the ssh_ca role. Run on the controller; pure functions, tested by files/test_ssh_ca.py."""
 
+import base64
 import ipaddress
 import json
+import os
 import re
+import stat
+import struct
 import time
 from datetime import datetime, timezone
 
@@ -105,7 +109,7 @@ def ssh_ca_proof_problems(ledger_text, hostnames, max_age_days=7, now=None):
         serial = entry.get("serial")
         if msg:
             problems.append(msg)
-        elif isinstance(serial, bool) or not isinstance(serial, (int, float)):
+        elif isinstance(serial, bool) or not isinstance(serial, int):
             problems.append("%s: serial is missing or not a number" % host)
         else:
             principal = entry.get("principal")
@@ -147,17 +151,138 @@ def ssh_ca_ledger_file_problems(st, path, controller_uid):
     return problems
 
 
-_BLOB = re.compile(r"[A-Za-z0-9+/=]{40,}")
+def ssh_ca_ledger_gate_problems(path, proof_hosts, play_hosts, max_age_days=7, now=None):
+    """Everything the removal gate needs from the ledger, computed here (on the controller) in one call:
+    the proof age limit (0 < days <= 30), the hosts to prove and the play's hosts, the ledger file itself
+    (lstat: regular file, owned by the user running ansible, 0600 or stricter, readable) and its content."""
+    problems = []
+    days = 7.0
+    try:
+        days = float(max_age_days)
+        if not 0 < days <= 30:   # also false for NaN
+            raise ValueError
+    except (TypeError, ValueError):
+        days = 7.0
+        problems.append("ssh_ca_proof_max_age_days %r is not a number of days above 0 and at most 30" % (max_age_days,))
+    proof_hosts = sorted(set(proof_hosts or []))
+    if not proof_hosts:
+        problems.append("no hosts in the inventory groups pi5, pi4 or k3s: nothing could have been proven")
+    stray = sorted(set(play_hosts or []) - set(proof_hosts))
+    if stray:
+        problems.append("these play hosts are not in pi5, pi4 or k3s, so nothing could have proven them: %s" % ", ".join(stray))
+    try:
+        st = os.lstat(path)
+        info = {"exists": True, "isreg": stat.S_ISREG(st.st_mode), "uid": st.st_uid, "mode": "%04o" % stat.S_IMODE(st.st_mode)}
+    except OSError:
+        info = {"exists": False}
+    file_problems = ssh_ca_ledger_file_problems(info, path, os.getuid())
+    if file_problems:
+        return problems + file_problems
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except (OSError, UnicodeDecodeError) as e:
+        return problems + ["cannot read the proof ledger %s: %s" % (path, e)]
+    return problems + ssh_ca_proof_problems(text, proof_hosts, days, now)
+
+
+# ---------------------------------------------------------------- authorized_keys lines
+
+_KEYTYPES = re.compile(r"^(ssh-ed25519|ssh-rsa|ssh-dss|ecdsa-sha2-nistp\d+|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)$")
+
+
+def _blob_type(blob):
+    """The key type written inside a base64 wire-format blob (None if it is not one)."""
+    try:
+        raw = base64.b64decode(blob, validate=True)
+        n = struct.unpack(">I", raw[:4])[0]
+        return raw[4:4 + n].decode("ascii")
+    except (ValueError, struct.error, UnicodeDecodeError):
+        return None
+
+
+def _split_fields(line):
+    """Whitespace-separated fields of an authorized_keys line, honouring double quotes (options hold spaces)."""
+    fields, cur, quoted, i = [], "", False, 0
+    while i < len(line):
+        c = line[i]
+        if quoted and c == "\\" and i + 1 < len(line):
+            cur += c + line[i + 1]
+            i += 2
+            continue
+        if c == '"':
+            quoted = not quoted
+        if c in " \t" and not quoted:
+            if cur:
+                fields.append(cur)
+            cur = ""
+        else:
+            cur += c
+        i += 1
+    if quoted:
+        return None
+    if cur:
+        fields.append(cur)
+    return fields
+
+
+def _split_options(text):
+    opts, cur, quoted = [], "", False
+    for c in text:
+        if c == '"':
+            quoted = not quoted
+        if c == "," and not quoted:
+            opts.append(cur)
+            cur = ""
+        else:
+            cur += c
+    opts.append(cur)
+    return opts
+
+
+def _parse_key_line(line):
+    """(options, type, blob) of one authorized_keys line, or None. Options come first (if any), then the key
+    type, then the blob; the blob must declare the same type. The comment is ignored."""
+    line = line.strip()
+    if not line or line.startswith("#"):
+        return None
+    fields = _split_fields(line)
+    if not fields:
+        return None
+    options = []
+    if not _KEYTYPES.match(fields[0]):
+        options = _split_options(fields[0])
+        fields = fields[1:]
+    if len(fields) < 2 or not _KEYTYPES.match(fields[0]) or _blob_type(fields[1]) != fields[0]:
+        return None
+    return options, fields[0], fields[1]
+
+
+# The only option a break-glass key may carry. Anything else (from=, command=, restrict, cert-authority,
+# principals=, no-touch-required, environment=, permitopen=...) makes it unusable from anywhere, or not a key.
+BREAKGLASS_OPTIONS = {"verify-required"}
 
 
 def ssh_ca_keys_present_in(keys, text):
-    """The entries of keys (public key lines, options allowed) whose key blob is a field of a live line of text."""
+    """The entries of keys (public key lines) that appear in text (an authorized_keys file) as a live line with the
+    SAME key type and blob, and with no options but verify-required: a break-glass key must be usable from anywhere."""
     live = set()
     for line in str(text or "").splitlines():
-        line = line.strip()
-        if line and not line.startswith("#"):
-            live.update(line.split())
-    return [k for k in keys or [] if (m := _BLOB.search(k)) and m.group(0) in live]
+        parsed = _parse_key_line(line)
+        if parsed and set(parsed[0]) <= BREAKGLASS_OPTIONS:
+            live.add((parsed[1], parsed[2]))
+    out = []
+    for k in keys or []:
+        parsed = _parse_key_line(str(k))
+        if parsed and (parsed[1], parsed[2]) in live:
+            out.append(k)
+    return out
+
+
+def ssh_ca_keys_overlap(a, b):
+    """Key lines that appear in both lists (same type and blob, whatever the options and comments)."""
+    ids = {(p[1], p[2]) for x in b or [] if (p := _parse_key_line(str(x)))}
+    return [x for x in a or [] if (p := _parse_key_line(str(x))) and (p[1], p[2]) in ids]
 
 
 class FilterModule:
@@ -168,5 +293,7 @@ class FilterModule:
             "ssh_ca_login_problems": ssh_ca_login_problems,
             "ssh_ca_proof_problems": ssh_ca_proof_problems,
             "ssh_ca_ledger_file_problems": ssh_ca_ledger_file_problems,
+            "ssh_ca_ledger_gate_problems": ssh_ca_ledger_gate_problems,
             "ssh_ca_keys_present_in": ssh_ca_keys_present_in,
+            "ssh_ca_keys_overlap": ssh_ca_keys_overlap,
         }

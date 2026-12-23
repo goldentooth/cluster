@@ -1,23 +1,26 @@
 # Removal of the old plain keys. Nothing else in this role removes a key.
-# It refuses unless the proof ledger (infra/ssh-ca/agents/prove/prove-nodes) shows, for EVERY host of the inventory
-# groups pi5, pi4 and k3s (not just the ones --limit selects; the play's hosts must be among them), a certificate
-# login newer than ssh_ca_proof_max_age_days with a numeric serial and an agent- principal, a CA-down drill newer
-# than the same age that covered every one of those hosts, and a ledger file that only the controller's user can
-# write. It also needs the operator's attestation that the controller itself already connects with a certificate,
-# and a break-glass key actually present in each node's authorized_keys. The ledger check runs once, on the controller.
-- name: Key bodies of the two lists
-  ansible.builtin.set_fact:
-    ssh_ca_remove_bodies: "{{ ssh_ca_plain_keys_to_remove | map('regex_search', '[A-Za-z0-9+/=]{40,}') | list }}"
-    ssh_ca_breakglass_bodies: "{{ ssh_ca_breakglass_keys | map('regex_search', '[A-Za-z0-9+/=]{40,}') | list }}"
-  run_once: true
-
+#
+# ALL the checks below run, for ALL the hosts of the play, before the first key is removed: site.yml runs the role
+# with `serial: 1`, and a check that only ran for the host being processed would let the first hosts lose their plain
+# key before the last one fails. So the gate is a handful of run_once tasks that look at every play host through
+# delegation; a host that cannot be reached, or lacks a break-glass key, stops everything. Only then do the removal
+# tasks run, host by host.
+#
+# The gate: the proof ledger (infra/ssh-ca/agents/prove/prove-nodes) shows, for EVERY host of the inventory groups
+# pi5, pi4 and k3s (the play's hosts must be among them), a certificate login newer than ssh_ca_proof_max_age_days
+# with a numeric serial and an agent- principal, a CA-down drill newer than that which covered every one of those
+# hosts, and a ledger file that only the controller's user can write. Each node has a break-glass key actually in
+# its authorized_keys, and Ansible's own connection to each node was authenticated with a certificate (sshd's
+# ExposeAuthInfo shows it), besides the operator's attestation.
+# Nothing the gate decides on is stored in a variable that `-e` could override: the hosts to prove and the ledger's
+# verdict are computed inside the assert, and the per-node checks fail their own task.
 - name: Something to remove, a ledger to read, a way back in
   ansible.builtin.assert:
     that:
       - ssh_ca_plain_keys_to_remove | length > 0
       - ssh_ca_proof_ledger | length > 0
       - ssh_ca_breakglass_keys | length > 0
-      - ssh_ca_remove_bodies | intersect(ssh_ca_breakglass_bodies) | length == 0
+      - ssh_ca_plain_keys_to_remove | ssh_ca_keys_overlap(ssh_ca_breakglass_keys) | length == 0
       - ssh_ca_remove_confirm_controller_cert | bool
     fail_msg: >-
       Removal needs ssh_ca_plain_keys_to_remove (non-empty), ssh_ca_proof_ledger (a path on the controller),
@@ -27,96 +30,56 @@
     quiet: true
   run_once: true
 
-- name: Hosts that must be proven (every host of pi5, pi4 and k3s, whatever --limit and any narrowing says)
-  ansible.builtin.set_fact:
-    ssh_ca_proof_hosts: "{{ (groups.get('pi5', []) + groups.get('pi4', []) + groups.get('k3s', [])) | unique | sort }}"
-    ssh_ca_unproven_play_hosts: "{{ ansible_play_hosts_all | difference(groups.get('pi5', []) + groups.get('pi4', []) + groups.get('k3s', [])) }}"
-  run_once: true
-
-- name: The user running ansible on the controller
-  ansible.builtin.command: id -u
-  delegate_to: localhost
-  become: false
-  run_once: true
-  register: ssh_ca_ctl_uid
-  changed_when: false
-  check_mode: false
-
-- name: The ledger file
-  ansible.builtin.stat:
-    path: "{{ ssh_ca_proof_ledger }}"
-    follow: false
-  delegate_to: localhost
-  become: false
-  run_once: true
-  register: ssh_ca_ledger_stat
-  check_mode: false
-
-- name: Problems with the ledger file itself (missing, not a regular file, not ours, too open)
-  ansible.builtin.set_fact:
-    ssh_ca_ledger_file_problems: "{{ ssh_ca_ledger_stat.stat | ssh_ca_ledger_file_problems(ssh_ca_proof_ledger, ssh_ca_ctl_uid.stdout) }}"
-  run_once: true
-
-- name: The ledger
-  ansible.builtin.slurp:
-    src: "{{ ssh_ca_proof_ledger }}"
-  delegate_to: localhost
-  become: false
-  run_once: true
-  register: ssh_ca_ledger
-  failed_when: false
-  when: ssh_ca_ledger_file_problems | length == 0
-
-- name: What the ledger says against the proof needed
-  ansible.builtin.set_fact:
-    ssh_ca_ledger_problems: >-
-      {{ ssh_ca_ledger_file_problems
-         if ssh_ca_ledger_file_problems | length > 0
-         else (['cannot read the proof ledger ' ~ ssh_ca_proof_ledger ~ ': ' ~ (ssh_ca_ledger.msg | default('unknown error'))]
-               if 'content' not in ssh_ca_ledger
-               else (ssh_ca_ledger.content | b64decode | ssh_ca_proof_problems(ssh_ca_proof_hosts, ssh_ca_proof_max_age_days))) }}
-  run_once: true
-
-- name: The ledger allows the removal
+- name: The ledger allows the removal (every host of pi5, pi4 and k3s, whatever --limit says)
   ansible.builtin.assert:
     that:
-      - ssh_ca_proof_hosts | length > 0
-      - ssh_ca_unproven_play_hosts | length == 0
-      - ssh_ca_ledger_problems | length == 0
+      - >-
+        ssh_ca_proof_ledger | ssh_ca_ledger_gate_problems(
+          (groups.get('pi5', []) + groups.get('pi4', []) + groups.get('k3s', [])) | unique | sort,
+          ansible_play_hosts_all, ssh_ca_proof_max_age_days) | length == 0
     fail_msg: >-
       Plain keys are NOT removed.
-      {{ ('These play hosts are not in pi5, pi4 or k3s, so nothing could have proven them: '
-          ~ (ssh_ca_unproven_play_hosts | join(', ')) ~ '. ') if ssh_ca_unproven_play_hosts | length > 0 else '' }}
-      {{ ssh_ca_ledger_problems | join('; ') }}.
-      Needed: a certificate login newer than {{ ssh_ca_proof_max_age_days }} days for every one of
-      {{ ssh_ca_proof_hosts | join(', ') }}, and a ca_down_drill newer than that covering all of them (prove-nodes).
-    success_msg: "Proof ledger ok for {{ ssh_ca_proof_hosts | join(', ') }}"
-  run_once: true
-
-- name: The authorized_keys on the node
-  ansible.builtin.slurp:
-    src: "{{ ssh_ca_removal_target }}"
-  register: ssh_ca_target_ak
-  failed_when: false
-  check_mode: false
-
-# Any host failing stops the whole play: no node loses its plain key while another cannot be shown to keep a way in.
-- name: A break-glass key is really in this node's authorized_keys
-  ansible.builtin.assert:
-    that:
-      - "'content' in ssh_ca_target_ak"
-      - ssh_ca_breakglass_keys | ssh_ca_keys_present_in(ssh_ca_target_ak.content | default('') | b64decode) | length > 0
-    fail_msg: >-
-      Plain keys are NOT removed: none of ssh_ca_breakglass_keys is in {{ ssh_ca_removal_target }} on
-      {{ inventory_hostname }} ({{ 'unreadable: ' ~ ssh_ca_target_ak.msg | default('') if 'content' not in ssh_ca_target_ak else 'read ok' }});
-      run the enrollment (it adds them) first.
+      {{ ssh_ca_proof_ledger | ssh_ca_ledger_gate_problems(
+           (groups.get('pi5', []) + groups.get('pi4', []) + groups.get('k3s', [])) | unique | sort,
+           ansible_play_hosts_all, ssh_ca_proof_max_age_days) | join('; ') }}.
+      Needed: a certificate login newer than {{ ssh_ca_proof_max_age_days }} days for every host of pi5, pi4 and k3s,
+      and a ca_down_drill newer than that covering all of them (prove-nodes).
     quiet: true
+  run_once: true
   any_errors_fatal: true
 
-- name: The proof is in
-  ansible.builtin.set_fact:
-    ssh_ca_proof_ok: true
+# Through Ansible's own connection (delegate_to each play host, become: false, so the session is the one Ansible
+# logs in with): sshd puts the file describing how that session authenticated in $SSH_USER_AUTH (ExposeAuthInfo yes,
+# in the drop-in). A certificate login has a `publickey ...-cert-v01@openssh.com` line there.
+- name: Ansible's own connection to each node authenticated with a certificate (else Plain keys are NOT removed)
+  ansible.builtin.shell:
+    cmd: 'if [ -n "$SSH_USER_AUTH" ] && [ -r "$SSH_USER_AUTH" ]; then cat "$SSH_USER_AUTH"; fi'
+  delegate_to: "{{ item }}"
+  become: false
   run_once: true
+  any_errors_fatal: true
+  loop: "{{ ansible_play_hosts_all }}"
+  loop_control:
+    label: "{{ item }}"
+  register: ssh_ca_gate_auth
+  changed_when: false
+  check_mode: false
+  failed_when: ssh_ca_gate_auth.stdout | default('') is not search('(?m)^publickey [^ ]*-cert-v01@openssh[.]com ')
+
+- name: A break-glass key is in each node's authorized_keys, usable from anywhere (else Plain keys are NOT removed)
+  ansible.builtin.slurp:
+    src: "{{ hostvars[item].ssh_ca_removal_target | default(ssh_ca_removal_target) }}"
+  delegate_to: "{{ item }}"
+  run_once: true
+  any_errors_fatal: true
+  loop: "{{ ansible_play_hosts_all }}"
+  loop_control:
+    label: "{{ item }}"
+  register: ssh_ca_gate_ak
+  check_mode: false
+  failed_when: >-
+    'content' not in ssh_ca_gate_ak
+    or (ssh_ca_breakglass_keys | ssh_ca_keys_present_in(ssh_ca_gate_ak.content | b64decode) | length == 0)
 
 - name: Remove the listed plain keys (never anything else)
   ansible.posix.authorized_key:
@@ -129,4 +92,3 @@
   loop: "{{ ssh_ca_plain_keys_to_remove }}"
   loop_control:
     label: "{{ item.split() | select('match', '^(ssh|sk|ecdsa)-') | first | default('key') }}"
-  when: ssh_ca_proof_ok | default(false) | bool

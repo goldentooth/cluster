@@ -20,7 +20,6 @@ from gt_k3s_lib import Ctx, Out, Refused, fail, ok, skip, manual  # noqa: E402
 
 R = L.Registry()
 check = R.check
-DEFAULT_CHANGES = Path.home() / "Projects/ndouglas/small-council/infra/changes/changes.py"
 
 
 # ---- applicability helpers
@@ -76,26 +75,30 @@ def g_seaweed(c: Ctx) -> Out:
 @check("changes.one_open", "no other goldentooth change open or overdue; with --change-id: exactly that one is open and names this node",
        "Stop. Another change is in progress (or yours is not open / does not name this node). Close or wait; do not stack changes.")
 def c_changes(c: Ctx) -> Out:
-    path = Path(os.environ.get("GT_CHANGES_PY") or c.a.changes_py or DEFAULT_CHANGES)
-    argv = [sys.executable, str(path), "list", "--recent", "1"]
-    c.cmds.append(" ".join(argv))
-    rc, out = L.run(argv, 30)
-    if rc != 0:
-        return fail(f"changes.py list failed (rc {rc}): {out.strip()[:150]}")
-    live = [ch for ch in L.parse_changes(out) if ch["system"].startswith("goldentooth") and ch["state"] in ("open", "overdue")]
-    if not live and "no changes" not in out and not L.parse_changes(out):
-        return fail("changes.py list printed nothing I can parse (format changed?)")
+    recs, problem = L.read_changes(c.a.changes_py, c.cmds)
+    if recs is None:
+        return fail(problem)
+    if not recs:
+        if c.a.changes_empty_ok:
+            return ok("log is empty; accepted because of --changes-empty-ok")
+        return skip(L.EMPTY_LOG_WHY)
+    live = [ch for ch in recs if ch["system"].startswith("goldentooth") and ch["state"] in ("open", "overdue")]
     cid = c.a.change_id
     if cid is None:
         return fail(f"open: {[x['id'] for x in live]}") if live else ok("no goldentooth change open (no --change-id given)")
-    mine = [x for x in live if x["id"] == cid]
     others = [x["id"] for x in live if x["id"] != cid]
     if others:
         return fail(f"other change(s) open or overdue: {others}")
+    mine = [x for x in recs if x["id"] == cid]
     if len(mine) != 1:
-        return fail(f"{cid} is not open (open: {[x['id'] for x in live]})")
-    if c.node not in mine[0]["nodes"]:
-        return fail(f"{cid} names {mine[0]['nodes']}, not {c.node}")
+        return fail(f"{cid} is not in the change log")
+    m = mine[0]
+    if not m["system"].startswith("goldentooth"):
+        return fail(f"{cid} is a change to {m['system']!r}, not goldentooth")
+    if m["state"] != "open":
+        return fail(f"{cid} is {m['state']}, it must be open")
+    if c.node not in m["nodes"]:
+        return fail(f"{cid} names {m['nodes']}, not {c.node}")
     return ok(f"{cid} is the one open change and names {c.node}")
 
 
@@ -428,8 +431,13 @@ def m_alert(c: Ctx) -> Out:
 
 
 @check("attendant.weirwood_snapshot", "a fresh weirwood snapshot job succeeded before any work touching inchfield or SeaweedFS",
-       "Stop. No snapshot, no work.", when=lambda c: c.a.step in ("4.4", "4.5"))
+       "Stop. 4.4: no snapshot, no work. 4.5: only if a snapshot is still required (see the command's note).", when=lambda c: c.a.step in ("4.4", "4.5"))
 def m_snap(c: Ctx) -> Out:
+    if c.a.step == "4.5":
+        k = f"kubectl --context {L.NEW_CONTEXT}"
+        return manual(f"only if a weirwood snapshot is still required; after the purge there should be none: ask the Works. If it is: "
+                      f"{k} -n weirwood create job weirwood-backup-manual-$(date +%m%d%H%M) --from=cronjob/weirwood-backup"
+                      f"  # then: {k} -n weirwood wait --for=condition=complete --timeout=120s job/<that job>")
     return manual(f"kubectl {OLDK} -n weirwood create job weirwood-backup-manual-$(date +%m%d%H%M) --from=cronjob/weirwood-backup"
                   f"  # then: kubectl {OLDK} -n weirwood wait --for=condition=complete --timeout=120s job/<that job>")
 
@@ -437,12 +445,13 @@ def m_snap(c: Ctx) -> Out:
 @check("attendant.seaweedfs_health", "SeaweedFS shows every volume with 2 copies, all four storage nodes up, before taking one down",
        "Stop. Do not take a storage node down while a volume has one copy.", when=lambda c: c.a.step in ("4.4", "4.5"))
 def m_sw(c: Ctx) -> Out:
-    return manual(f"kubectl {OLDK} -n seaweedfs exec <master-pod> -- sh -c 'echo volume.list | weed shell'   # namespace/pod names per the gitops repo")
+    k = f"--context {L.NEW_CONTEXT}" if c.a.step == "4.5" else OLDK          # 4.5: SeaweedFS already runs in the new cluster
+    return manual(f"kubectl {k} -n seaweedfs exec <master-pod> -- sh -c 'echo volume.list | weed shell'   # namespace/pod names per the gitops repo")
 
 
-@check("attendant.etcd_snapshot", "a fresh etcd snapshot of the old cluster (4.4 item 1)", "Stop. No snapshot, no crossover.", when=lambda c: c.a.step == "4.4")
+@check("attendant.etcd_snapshot", "a fresh etcd snapshot of the old cluster (4.4 item 1), taken by lefford's service", "Stop. No snapshot, no crossover.", when=lambda c: c.a.step == "4.4")
 def m_etcd(c: Ctx) -> Out:
-    return manual("talosctl etcd snapshot db.snapshot   # by the attendant: agents have no talosctl")
+    return manual("on lefford: sudo systemctl start gt-etcd-snapshot.service   # then check its journal; agents have no talosctl")
 
 
 def build_parser():
@@ -450,18 +459,19 @@ def build_parser():
     L.add_common_args(ap, ["4.3", "4.4", "4.5"])
     ap.add_argument("--phase", required=True, choices=["before-drain", "before-join"])
     ap.add_argument("--change-id")
+    ap.add_argument("--changes-empty-ok", action="store_true", help="accept a change log with no record at all (otherwise SKIP: it may be the wrong log)")
     ap.add_argument("--changes-py", help="path of infra/changes/changes.py (or env GT_CHANGES_PY)")
     ap.add_argument("--rejoin", action="store_true", help="the node already exists in the new cluster and this is the intended rejoin")
     ap.add_argument("--expect-os", help="override the expected VERSION_ID")
     return ap
 
 
-def main(argv=None) -> int:
+def main(argv=None, today=None) -> int:
     a = build_parser().parse_args(argv)
     if a.change_id is not None and not re.fullmatch(r"chg-[0-9a-z-]{4,40}", a.change_id):
         print("REFUSED: --change-id must look like chg-YYYYMMDD-HHMM-xxxx", file=sys.stderr)
         return 1
-    ctx = Ctx(a)
+    ctx = Ctx(a, today=today)
     bad = L.validate_ssh_target(ctx)
     if bad:
         print(f"REFUSED: {bad}", file=sys.stderr)

@@ -9,12 +9,13 @@
 #   cilium-cleanup   remove old Cilium leftovers (Pi 5s that ran the old cluster)
 # Flags: --yes-node HOST (required except for check; must equal `hostname -s`),
 #        --allow-cluster-init-host, --i-removed-the-member, --remove-binary,
-#        --wipe-kubelet (uninstall also removes /var/lib/kubelet and /var/lib/cni),
+#        --wipe-kubelet (kill/uninstall also remove /var/lib/cni, uninstall also /var/lib/kubelet; both
+#        are kept otherwise),
 #        --wipe-local-storage (uninstall also removes <data dir>/storage, the local-path volumes)
 #
 # TOUCHES ONLY: the unit files k3s.service / k3s-agent.service, /etc/rancher/k3s, /etc/rancher/node,
 # K3S_DATA_DIR (only /var/lib/rancher/k3s or /var/lib/longhorn/k3s, exactly; must agree with data-dir in
-# config.yaml), /var/lib/kubelet and /var/lib/cni (uninstall: only with --wipe-kubelet), /run/k3s, /run/netns/cni-*, links flannel.1 cni0 flannel-v6.1 kube-ipvs0 (+ their
+# config.yaml), /var/lib/kubelet and /var/lib/cni (only with --wipe-kubelet), /run/k3s, /run/netns/cni-*, links flannel.1 cni0 flannel-v6.1 kube-ipvs0 (+ their
 # cni0 ports), iptables rules naming KUBE- CNI- cali: flannel (and, in cilium-cleanup only: cilium),
 # /etc/cni/net.d/*cilium*, cilium_* links, /sys/fs/bpf/tc, /sys/fs/bpf/cilium, the cgroup2 mount at
 # /run/cilium/cgroupv2, and with --remove-binary /usr/local/bin/{k3s,kubectl,crictl,ctr}.
@@ -96,15 +97,32 @@ check_data_dir() {
   fi
 }
 
-# mount points at or under PREFIX (a path ending in / matches only below), deepest first
+# mount points at or under PATH, anchored on a path boundary (/run/k3s does not match /run/k3s-x),
+# deepest first. A PATH ending in "-" (/run/netns/cni-) is a plain name prefix.
 mounts_under() {
   [ -r "$MOUNTS" ] || return 0
-  awk -v p="$1" '$2 == p || index($2, p) == 1 { print $2 }' "$MOUNTS" | sort -r
+  awk -v p="${1%/}" 'substr(p, length(p)) == "-" ? index($2, p) == 1 : ($2 == p || index($2, p "/") == 1) { print $2 }' "$MOUNTS" | sort -r
+}
+
+# is PATH itself a mount point?
+is_mountpoint() { [ -r "$MOUNTS" ] && awk -v p="$1" '$2 == p { f = 1 } END { exit !f }' "$MOUNTS"; }
+
+# process names (comm, never command lines: those contain our own arguments and wrapper arguments) matching
+# ERE, excluding this script and its ancestors. Prints "pid name".
+procs_named() {
+  _tree=$("$PS" -e -o pid= -o ppid= 2>/dev/null)
+  "$PS" -e -o pid= -o comm= 2>/dev/null | awk -v re="$1" -v self="$$" -v tree="$_tree" '
+    BEGIN {
+      n = split(tree, L, "\n")
+      for (i = 1; i <= n; i++) { split(L[i], f, " "); par[f[1]] = f[2] }
+      for (p = self; p > 1 && !(p in skip); p = par[p]) skip[p] = 1
+    }
+    !($1 in skip) && $2 ~ re { print $1, $2 }'
 }
 
 # [killall] do_unmount_and_remove: unmount (repeatedly, bounded: a mount point can be stacked or listed
 # twice), re-read the mount table, and only if nothing is left under PREFIX remove the mount points.
-# Never rm -rf through a mount: if anything stays mounted the whole script stops.
+# Never rm -rf --one-file-system through a mount: if anything stays mounted the whole script stops.
 do_unmount_and_remove() {
   _list=$(mounts_under "$1")
   [ -n "$_list" ] || return 0
@@ -117,7 +135,7 @@ do_unmount_and_remove() {
     _n=$((_n + 1))
   done
   [ -z "$(mounts_under "$1")" ] || die "still mounted under $1, removing nothing"
-  printf '%s\n' "$_list" | sort -u | while IFS= read -r _m; do rm -rf "${ROOT:?}$_m"; done
+  printf '%s\n' "$_list" | sort -u | while IFS= read -r _m; do rm -rf --one-file-system "${ROOT:?}$_m"; done
 }
 
 # [killall] getshims: pids of containerd shims that belong to this data dir
@@ -177,18 +195,16 @@ do_kill() {
   # [killall] delete the CNI network namespaces
   "$IP" netns show 2>/dev/null | awk '/cni-/ { print $1 }' | while read -r _ns; do "$IP" netns delete "$_ns"; done
   remove_interfaces
-  [ "${KEEP_CNI:-0}" = 1 ] || rm -rf "${ROOT:?}/var/lib/cni"
+  [ "$WIPE_KUBELET" = 1 ] && rm -rf --one-file-system "${ROOT:?}/var/lib/cni"
   filter_rules "$IPTABLES_SAVE" "$IPTABLES_RESTORE" 'KUBE-|CNI-|cali:|flannel'
   filter_rules "$IP6TABLES_SAVE" "$IP6TABLES_RESTORE" 'KUBE-|CNI-|cali:|flannel'
   return 0
 }
 
 do_uninstall() {
-  [ "$WIPE_KUBELET" = 1 ] && KEEP_CNI=0 || KEEP_CNI=1
   do_kill
   # The data dir itself must not be a mount point, and nothing may stay mounted below it (or below
   # /var/lib/kubelet when that is to go): do_unmount_and_remove stops the script otherwise.
-  if mounts_under "$K3S_DATA_DIR" | grep -qFx -- "$K3S_DATA_DIR"; then die "$K3S_DATA_DIR is itself a mount point"; fi
   do_unmount_and_remove "$K3S_DATA_DIR/"
   [ "$WIPE_KUBELET" = 1 ] && do_unmount_and_remove /var/lib/kubelet/
   # [uninstall] disable and remove the units
@@ -200,9 +216,9 @@ do_uninstall() {
     fi
   done
   "$SYSTEMCTL" daemon-reload
-  # [uninstall] config, token, node password, data dir (rm -rf only after the mount re-check above)
-  rm -rf "${ROOT:?}/etc/rancher/k3s" "${ROOT:?}/etc/rancher/node" "${DATA:?}"
-  if [ "$WIPE_KUBELET" = 1 ]; then rm -rf "${ROOT:?}/var/lib/kubelet" "${ROOT:?}/var/lib/cni"; fi
+  # [uninstall] config, token, node password, data dir (rm -rf --one-file-system only after the mount re-check above)
+  rm -rf --one-file-system "${ROOT:?}/etc/rancher/k3s" "${ROOT:?}/etc/rancher/node" "${DATA:?}"
+  if [ "$WIPE_KUBELET" = 1 ]; then rm -rf --one-file-system "${ROOT:?}/var/lib/kubelet" "${ROOT:?}/var/lib/cni"; fi
   if [ "$REMOVE_BIN" = 1 ]; then
     for _b in kubectl crictl ctr; do
       [ -L "$ROOT/usr/local/bin/$_b" ] && rm -f "${ROOT:?}/usr/local/bin/$_b"
@@ -225,7 +241,7 @@ do_cilium_cleanup() {
     unit_busy "$_s" && die "$_s is still active (or changing state); stop and disable it first"
   done
   # Old shims or Cilium processes still running: deleting links and BPF under them is not safe.
-  _left=$("$PS" -e -o pid= -o args= 2>/dev/null | awk '/[c]ontainerd-shim/ || /[c]ilium/ { print }')
+  _left=$(procs_named '^(cilium-agent|cilium-envoy|containerd-shim)')
   [ -z "$_left" ] || die "containerd-shim or cilium processes still running; reboot the node instead (the primary path), then rerun check"
   # cilium-cni config, so nothing picks Cilium up again
   for _f in "$ROOT"/etc/cni/net.d/*cilium*; do [ -e "$_f" ] && { say "remove $_f"; rm -f "$_f"; }; done
@@ -237,7 +253,7 @@ do_cilium_cleanup() {
   filter_rules "$IPTABLES_SAVE" "$IPTABLES_RESTORE" '[Cc][Ii][Ll][Ii][Uu][Mm]'
   filter_rules "$IP6TABLES_SAVE" "$IP6TABLES_RESTORE" '[Cc][Ii][Ll][Ii][Uu][Mm]'
   # pinned BPF (unlinking a pin detaches its program/link)
-  rm -rf "${ROOT:?}/sys/fs/bpf/tc" "${ROOT:?}/sys/fs/bpf/cilium"
+  rm -rf --one-file-system "${ROOT:?}/sys/fs/bpf/tc" "${ROOT:?}/sys/fs/bpf/cilium"
   # cgroup2 mount only if it is Cilium's own
   do_unmount_and_remove /run/cilium/cgroupv2
   return 0
@@ -260,7 +276,7 @@ do_check() {
     [ -e "$ROOT$_p" ] && say "info: $_p exists (kept unless uninstall --wipe-kubelet; not counted)"
   done
   [ -e "$DATA/agent/pod-manifests/kube-vip.yaml" ] && found "kube-vip static pod manifest $K3S_DATA_DIR/agent/pod-manifests/kube-vip.yaml"
-  _procs=$("$PS" -e -o pid= -o args= 2>/dev/null | awk '/[c]ontainerd-shim/ || /[c]ilium/ || /\/usr\/local\/bin\/[k]3s/ { print }')
+  _procs=$(procs_named '^(cilium-agent|cilium-envoy|containerd-shim|k3s)')
   [ -z "$_procs" ] || found "processes: $(printf '%s' "$_procs" | tr '\n' ';')"
   _links=$("$IP" -br link 2>/dev/null | awk '{ n = $1; sub(/@.*/, "", n) } n == "flannel.1" || n == "cni0" || n ~ /^cilium_/ { printf "%s ", n }')
   [ -z "$_links" ] || found "interfaces: $_links"
@@ -285,6 +301,12 @@ if [ "$MODE" != cilium-cleanup ]; then check_data_dir; fi
 if [ "$MODE" != cilium-cleanup ] && [ -f "$CONFIG" ] && grep -Eq '^cluster-init:[[:space:]]*"?true' "$CONFIG" \
   && [ "$ALLOW_INIT" != 1 ]; then
   die "$CONFIG has cluster-init: true; pass --allow-cluster-init-host if you really mean this host"
+fi
+
+if [ "$MODE" != cilium-cleanup ]; then
+  for _p in "$K3S_DATA_DIR" $([ "$WIPE_KUBELET" = 1 ] && echo /var/lib/kubelet /var/lib/cni); do
+    if is_mountpoint "$_p"; then die "$_p is itself a mount point; refusing (unmount it deliberately first)"; fi
+  done
 fi
 
 if [ "$MODE" = uninstall ] && [ -d "$DATA/server/db/etcd" ] && [ "$REMOVED_MEMBER" != 1 ]; then

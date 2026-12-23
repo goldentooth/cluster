@@ -36,6 +36,8 @@ sed -i "\\#^[^ ]* $1 #d" "$ROOT/proc/self/mounts"; exit 0''',
     "kill": 'echo "kill $*" >> "$LOG"',
     "ps": '''
 case "$*" in
+  *comm*) cat "$STATE/ps_comm" 2>/dev/null ;;
+  *"-o pid= -o ppid="*) cat "$STATE/ps_tree" 2>/dev/null ;;
   *ppid*) cat "$STATE/ps_ppid" 2>/dev/null ;;
   *) cat "$STATE/ps_args" 2>/dev/null ;;
 esac
@@ -230,7 +232,7 @@ def test_kill_order_and_effects(node):
     assert "ip link delete cilium_vxlan" not in c  # kill leaves cilium alone
     assert "umount /var/lib/longhorn" not in c
     assert (node.state / "ipt_restored").read_text() == "*nat\n-A INPUT -p tcp -j ACCEPT\nCOMMIT\n"
-    assert not (node.root / "var/lib/cni").exists()
+    assert (node.root / "var/lib/cni/x").exists()  # kept without --wipe-kubelet
     # kill removes nothing else
     assert (node.root / "var/lib/rancher/k3s/server/db/etcd/member").exists()
     assert (node.root / "etc/rancher/k3s/token").exists()
@@ -347,7 +349,7 @@ def test_check_clean_is_zero_and_readonly(node):
 
 def test_check_reports_everything(node):
     server(node)
-    node.st("ps_args", "200 /var/lib/rancher/k3s/data/a/bin/containerd-shim-runc-v2\n")
+    node.st("ps_comm", "200 containerd-shim\n")
     node.st("links", "eth0 UP\nflannel.1 UNKNOWN\ncni0 UP\ncilium_host@cilium_net UP\n")
     node.st("ss", "UNCONN 0 0 0.0.0.0:8472 0.0.0.0:*\n")
     node.f("/etc/cni/net.d/05-cilium.conflist")
@@ -520,11 +522,19 @@ def test_config_data_dir_match_ok(node):
     assert node.run("uninstall", "--yes-node", "node1", env={"K3S_DATA_DIR": "/var/lib/longhorn/k3s"}).returncode == 0
 
 
-@pytest.mark.parametrize("proc", ["300 /opt/cni/containerd-shim-runc-v2 -namespace k8s.io",
-                                  "301 cilium-agent --config-dir=/tmp/cilium/config-map"])
+WRAPPERS_ARGS = ("900 /usr/bin/python3 ansible-playbook teardown.yml cilium-cleanup\n"
+                 "901 sudo sh /tmp/.ansible/gt-k3s-teardown.sh cilium-cleanup --yes-node node1\n"
+                 "902 sh /tmp/.ansible/gt-k3s-teardown.sh cilium-cleanup --yes-node node1\n")
+WRAPPERS_COMM = "1 systemd\n900 ansible-playbook\n901 sudo\n902 sh\n"
+WRAPPERS_TREE = "1 0\n900 1\n901 900\n902 901\n"
+
+
+@pytest.mark.parametrize("proc", ["300 containerd-shim", "301 cilium-agent", "302 cilium-envoy-st"])
 def test_cilium_cleanup_refuses_with_processes(node, proc):
     node.f("/etc/cni/net.d/05-cilium.conflist")
-    node.st("ps_args", proc + "\n")
+    node.st("ps_args", WRAPPERS_ARGS)
+    node.st("ps_comm", WRAPPERS_COMM + proc + "\n")
+    node.st("ps_tree", WRAPPERS_TREE + "300 1\n301 1\n302 1\n")
     r = node.run("cilium-cleanup", "--yes-node", "node1")
     assert r.returncode == 2 and "reboot" in r.stderr
     assert (node.root / "etc/cni/net.d/05-cilium.conflist").exists()
@@ -545,3 +555,63 @@ def test_member_hint_uses_loopback_metrics(node):
     r = node.run("uninstall", "--yes-node", "node1")
     assert "127.0.0.1:2381/metrics | grep etcd_server_is_learner" in r.stderr
     assert "2381/health" not in r.stderr
+
+
+# ---- round two --------------------------------------------------------------------------------
+def test_cilium_cleanup_not_triggered_by_own_cmdline_or_wrappers(node):
+    node.f("/etc/cni/net.d/05-cilium.conflist")
+    node.st("ps_args", WRAPPERS_ARGS)
+    node.st("ps_comm", WRAPPERS_COMM)
+    node.st("ps_tree", WRAPPERS_TREE)
+    r = node.run("cilium-cleanup", "--yes-node", "node1")
+    assert r.returncode == 0, r.stderr
+    assert not (node.root / "etc/cni/net.d/05-cilium.conflist").exists()
+
+
+def test_check_not_triggered_by_cmdline_word_cilium(node):
+    node.st("ps_args", WRAPPERS_ARGS)
+    node.st("ps_comm", WRAPPERS_COMM)
+    assert node.run("check").returncode == 0
+
+
+@pytest.mark.parametrize("target", ["/var/lib/kubelet", "/var/lib/cni", "/var/lib/rancher/k3s"])
+def test_mountpoint_itself_refused(node, target):
+    server(node)
+    node.mounts(f"/dev/x {target} ext4 rw 0 0")
+    r = node.run("uninstall", "--yes-node", "node1", "--i-removed-the-member", "--wipe-kubelet")
+    assert r.returncode == 2 and "mount point" in r.stderr
+    assert node.calls() == []
+    assert (node.root / "var/lib/kubelet/pods/p").exists() and (node.root / "etc/rancher/k3s/token").exists()
+
+
+def test_kubelet_mountpoint_ok_without_wipe_flag(node):
+    server(node)
+    node.mounts("/dev/x /var/lib/kubelet ext4 rw 0 0")
+    assert node.run("uninstall", "--yes-node", "node1", "--i-removed-the-member").returncode == 0
+    assert (node.root / "var/lib/kubelet/pods/p").exists()
+
+
+def test_every_rm_rf_is_one_file_system():
+    import re
+    src = SCRIPT.read_text()
+    code = [l for l in src.splitlines() if not l.lstrip().startswith("#")]
+    rms = [l for l in code if re.search(r"\brm -[a-z]*r", l)]
+    assert rms and all("--one-file-system" in l for l in rms), rms
+
+
+def test_kill_keeps_cni_unless_wipe_flag(node):
+    node.f("/etc/systemd/system/k3s-agent.service")
+    node.f("/var/lib/cni/x")
+    assert node.run("kill", "--yes-node", "node1").returncode == 0
+    assert (node.root / "var/lib/cni/x").exists()
+    assert node.run("kill", "--yes-node", "node1", "--wipe-kubelet").returncode == 0
+    assert not (node.root / "var/lib/cni").exists()
+
+
+def test_mount_prefix_is_anchored(node):
+    node.f("/run/k3s/x")
+    node.mounts("tmpfs /run/k3s-x tmpfs rw 0 0", "tmpfs /var/lib/kubelet/pods-x tmpfs rw 0 0",
+                "tmpfs /run/k3s/a tmpfs rw 0 0", "nsfs /run/netns/cni-abc nsfs rw 0 0")
+    assert node.run("kill", "--yes-node", "node1").returncode == 0
+    um = sorted(c for c in node.calls() if c.startswith("umount"))
+    assert um == ["umount /run/k3s/a", "umount /run/netns/cni-abc"]

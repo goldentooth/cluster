@@ -34,7 +34,9 @@ WEIRWOOD LIMITS (binding, hard-coded below, tested):
 Exit codes: 0 ok; 2 a gate refused (nothing touched); 3 not enough free space;
 4 verification differs on a --quiesced run; 5 unclassified entries; 6 rsync or
 ssh failed (re-run the same command: it is restartable); 7 not quiesced;
-8 nothing to copy (no allowed units on the node).
+8 nothing to copy (no allowed units on the node). With several nodes the exit
+code is the worst by severity (4, 7, 3, 6, 5, 8, 0), and a result line is printed
+for every node.
 """
 import argparse
 import datetime
@@ -100,6 +102,11 @@ KNOWN_UNIT_PATTERNS = ["pvc-*", "local-path-provisioner/pvc-*"]
 # (sd-flash), netboot_root (gt-netboot), k3s_data_dir (k3s). Not data to copy; they
 # must not stop the run (exit 5), and are never copied (the whitelist ends in exclude-all).
 IGNORED_NAMES = ["lost+found", "sd-flash", "gt-netboot", "k3s"]
+
+# processes of the old cluster whose presence means the node is not quiet
+# (fnmatch on `ps -e -o comm=`; container workloads are invisible to the fd scan)
+OLD_CLUSTER_PROCS = ["kubelet", "containerd*", "crio", "kube-proxy"]
+RECENT_MINUTES = 2
 
 # any path component containing this, in any case, is excluded inside units too
 WEIRWOOD_RSYNC = "--exclude=*[Ww][Ee][Ii][Rr][Ww][Oo][Oo][Dd]*"
@@ -228,16 +235,28 @@ def check_hold(today, purge_ok, moving):
 
 
 def check_change_open(changes_py, change, nodes):
+    """changes.py reads the real log (/var/lib/council-governor/changes.jsonl) only
+    with COUNCIL_HOST=lefford in its environment, and sudo drops the environment,
+    so it is set here. The record must be a goldentooth* system, state exactly
+    'open', and name every node."""
     path = os.path.expanduser(changes_py or os.environ.get("GT_CHANGES_PY") or DEFAULT_CHANGES_PY)
     if not os.path.isfile(path):
         raise Refuse(f"cannot verify the change record: {path} not found (--changes-py)")
+    env = dict(os.environ, COUNCIL_HOST="lefford")
     p = subprocess.run([sys.executable, path, "list", "--recent", str(CHANGES_RECENT_HOURS)],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, env=env)
     if p.returncode != 0:
         raise Refuse(f"changes.py list failed ({p.returncode}): {p.stderr.strip()[-300:]}")
-    for line in p.stdout.splitlines():
-        m = CHANGES_LINE_RE.match(line)
-        if m and m.group(1) == change:
+    recs = [m for m in (CHANGES_LINE_RE.match(l) for l in p.stdout.splitlines()) if m]
+    if not recs:
+        raise Refuse("changes.py list shows no change records at all in the last "
+                     f"{CHANGES_RECENT_HOURS} h. Either none was opened, or it is reading the wrong log: it uses "
+                     "/var/lib/council-governor/changes.jsonl only with COUNCIL_HOST=lefford (set by this tool), "
+                     "so check the file exists and is readable by this user")
+    for m in recs:
+        if m.group(1) == change:
+            if not m.group(3).startswith("goldentooth"):
+                raise Refuse(f"change {change} is for system {m.group(3)!r}, not goldentooth*")
             if m.group(2) != "open":
                 raise Refuse(f"change {change} is [{m.group(2)}], not open")
             named = [n for n in m.group(4).split(",") if n]
@@ -245,7 +264,7 @@ def check_change_open(changes_py, change, nodes):
             if missing:
                 raise Refuse(f"change {change} does not name node(s) {', '.join(missing)} (it names: {m.group(4) or 'none'})")
             return
-    raise Refuse(f"change {change} is not among the open change records (changes.py list --recent {CHANGES_RECENT_HOURS})")
+    raise Refuse(f"change {change} is not among the change records of the last {CHANGES_RECENT_HOURS} h")
 
 
 def check_change(change):
@@ -315,13 +334,18 @@ def sudo_sh(script):
     return "sudo -n sh -c " + shlex.quote(script)
 
 
-def filter_args(allowed_rels, denied_rels):
+def glob_esc(path):
+    """Escape rsync/find glob characters in a literal path."""
+    return re.sub(r"([\\\[\]*?])", r"\\\1", path)
+
+
+def filter_args(allowed_rels, denied_rels, files=()):
     """Rsync filter rules: denied first, then a whitelist, then exclude all.
     The final '- *' means nothing unlisted is ever copied, even if it appears
     after the plan was made. First match wins in rsync."""
     args = [WEIRWOOD_RSYNC]
     for rel in denied_rels:
-        args.append("--exclude=/" + rel)
+        args.append("--exclude=/" + glob_esc(rel))
     dirs = []
     for rel in allowed_rels:
         parts = rel.split("/")
@@ -330,14 +354,15 @@ def filter_args(allowed_rels, denied_rels):
             if d not in dirs:
                 dirs.append(d)
     for d in dirs:
-        args.append("--include=/" + d + "/")
+        args.append("--include=/" + glob_esc(d) + "/")
     for rel in allowed_rels:
-        args.append("--include=/" + rel + "/***")
+        # a directory unit takes its whole subtree; a file or symlink unit is itself
+        args.append("--include=/" + glob_esc(rel) + ("" if rel in files else "/***"))
     args.append("--exclude=*")
     return args
 
 
-def rsync_pull_cmd(node, root, target, allowed, denied, cipher, bwlimit, delete, extra=(), opts=()):
+def rsync_pull_cmd(node, root, target, allowed, denied, cipher, bwlimit, delete, extra=(), opts=(), files=()):
     ssh = shlex.join(["ssh", "-c", cipher] + list(opts) + ["-o", "Compression=no"])
     cmd = ["rsync"] + RSYNC_BASE + ["--info=progress2,stats2", "-e", ssh,
                                     "--rsync-path=sudo -n rsync"]
@@ -346,18 +371,18 @@ def rsync_pull_cmd(node, root, target, allowed, denied, cipher, bwlimit, delete,
     if delete:
         cmd.append("--delete")
     cmd += list(extra)
-    cmd += filter_args(allowed, denied)
+    cmd += filter_args(allowed, denied, files)
     cmd += [f"{node}:{root}/", target + "/"]
     return cmd
 
 
-def rsync_push_cmd(node, root, source, allowed, denied, cipher, dry, opts=()):
+def rsync_push_cmd(node, root, source, allowed, denied, cipher, dry, opts=(), files=()):
     ssh = shlex.join(["ssh", "-c", cipher] + list(opts) + ["-o", "Compression=no"])
     cmd = ["rsync"] + RSYNC_BASE + ["--info=progress2,stats2", "-e", ssh,
                                     "--rsync-path=sudo -n rsync"]
     if dry:
         cmd += ["-n", "-i"]
-    cmd += filter_args(allowed, denied)
+    cmd += filter_args(allowed, denied, files)
     cmd += [source + "/", f"{node}:{root}/"]
     return cmd
 
@@ -494,12 +519,14 @@ def plan_node(node, cfg, log):
     plan = {"node": node, "roots": {}, "total": 0}
     for root in ROOTS:
         units = enumerate_units(node, root, cfg, log)
-        allowed, denied, unclassified, ignored = [], [], [], []
+        allowed, denied, unclassified, ignored, files = [], [], [], [], []
         for rel, _kind in units:
             c = classify(rel, cfg.purge_ok, cfg.allow_paths, cfg.excludes)
             log.line(f"  {root}/{rel}: {c}")
             if c == "allow":
                 allowed.append(rel)
+                if _kind != "d":
+                    files.append(rel)
             elif c in ("deny-weirwood", "deny-seaweedfs", "excluded"):
                 denied.append(rel)
             elif c == "ignore":
@@ -515,9 +542,31 @@ def plan_node(node, cfg, log):
                 if sz.isdigit():
                     sizes[path[2:] if path.startswith("./") else path] = int(sz)
         plan["roots"][root] = {"allowed": allowed, "denied": denied, "unclassified": unclassified,
-                               "ignored": ignored, "sizes": sizes}
+                               "ignored": ignored, "sizes": sizes, "files": files}
         plan["total"] += sum(sizes.values())
     return plan
+
+
+SEVERITY = (4, 7, 3, 6, 5, 8)      # worst first; 0 last
+
+
+def worst(codes):
+    codes = [c for c in codes if c]
+    if not codes:
+        return 0
+    return min(codes, key=lambda c: SEVERITY.index(c) if c in SEVERITY else len(SEVERITY))
+
+
+def safe_node(node, cfg, today, log):
+    """One node's failure must not discard the others' results."""
+    try:
+        return do_node(node, cfg, today, log)
+    except Refuse as e:
+        log.line(f"{node}: REFUSED: {e}")
+        return e.code
+    except Exception as e:      # a bug or an OS error is still a result for this node
+        log.line(f"{node}: ERROR {type(e).__name__}: {e}")
+        return 6
 
 
 def do_node(node, cfg, today, log):
@@ -553,7 +602,7 @@ def do_node(node, cfg, today, log):
         target = dest_for(cfg.real_dest, node, root)
         cmds.append((root, target, d, rsync_pull_cmd(host_of(cfg, node), root, target, d["allowed"], d["denied"],
                                                      cfg.cipher, cfg.bwlimit, cfg.delete,
-                                                     opts=ssh_opts(cfg))))
+                                                     opts=ssh_opts(cfg), files=d["files"])))
     for _r, _t, _d, c in cmds:
         log.line("PLAN: " + shlex.join(c))
     if not cfg.go:
@@ -571,11 +620,11 @@ def go_node(node, cfg, plan, cmds, log):
     try:
         log.line(f"change {cfg.change}; node {node}; quiesced={cfg.quiesced}; delete={cfg.delete}")
         if cfg.quiesced:
-            busy = open_users(node, cfg, plan, log)
-            if busy:
-                log.line("NOT QUIESCED: processes on the node still have files open under the units to copy: "
-                         + ", ".join(busy))
-                log.line("Scale the workloads to 0 and wait for the pods to end, then re-run.")
+            why = not_quiet(node, cfg, plan, log)
+            if why:
+                for w in why:
+                    log.line("NOT QUIESCED: " + w)
+                log.line("Scale the workloads to 0, stop the old kubelet/containerd, wait, then re-run.")
                 return 7
         rc_final = 0
         if not cfg.verify_only:
@@ -597,13 +646,37 @@ def go_node(node, cfg, plan, cmds, log):
         f.close()
 
 
+def not_quiet(node, cfg, plan, log):
+    """Reasons the node cannot be treated as quiesced (empty = quiet):
+    old-cluster processes running, a file under an allowed unit written in the
+    last RECENT_MINUTES, or a process with a unit file open (extra)."""
+    why = []
+    p = run_capture(ssh_cmd(node, cfg, "ps -e -o comm="), log)
+    names = sorted({l.strip() for l in p.stdout.splitlines() if l.strip()})
+    bad = [n for n in names if any(fnmatch.fnmatchcase(n, pat) for pat in OLD_CLUSTER_PROCS)]
+    if bad:
+        why.append("old-cluster processes are running on the node: " + ", ".join(bad))
+    for root, d in plan["roots"].items():
+        if not d["allowed"]:
+            continue
+        units = " ".join(shlex.quote("./" + r) for r in d["allowed"])
+        script = f"cd {shlex.quote(root)} || exit 1; find {units} -xdev -mmin -{RECENT_MINUTES} -print -quit"
+        q = run_capture(ssh_cmd(node, cfg, sudo_sh(script)), log)
+        if q.stdout.strip():
+            why.append(f"{root}: something was modified in the last {RECENT_MINUTES} min (e.g. {q.stdout.strip().splitlines()[0]})")
+    busy = open_users(node, cfg, plan, log)
+    if busy:
+        why.append("processes still have files open under the units to copy: " + ", ".join(busy))
+    return why
+
+
 def open_users(node, cfg, plan, log):
     """Processes holding files open under the ALLOWED units only (never the
     whole roots: the k3s data dir and SeaweedFS dirs are not scanned or named)."""
     paths = [f"{root}/{u}" for root, d in plan["roots"].items() for u in d["allowed"]]
     if not paths:
         return []
-    lnames = " -o ".join(f"-lname {shlex.quote(x)} -o -lname {shlex.quote(x + '/*')}" for x in paths)
+    lnames = " -o ".join(f"-lname {shlex.quote(glob_esc(x))} -o -lname {shlex.quote(glob_esc(x) + '/*')}" for x in paths)
     fixed = " ".join("-e " + shlex.quote(" " + x + "/") for x in paths)
     script = (f"find /proc/[0-9]*/fd -maxdepth 1 \\( {lnames} \\) 2>/dev/null | cut -d/ -f3; "
               f"grep -l -F {fixed} /proc/[0-9]*/maps 2>/dev/null | cut -d/ -f3; true")
@@ -698,7 +771,7 @@ def restore_plan(cfg, log):
             if not os.path.isdir(src):
                 log.line(f"# {node}: nothing under {src}")
                 continue
-            allowed, denied = [], []
+            allowed, denied, files = [], [], []
             for name in sorted(os.listdir(src)):
                 if name in ROOTS[root]["expand"] and os.path.isdir(os.path.join(src, name)):
                     kids = [name + "/" + k for k in sorted(os.listdir(os.path.join(src, name)))]
@@ -707,9 +780,12 @@ def restore_plan(cfg, log):
                 for rel in kids:
                     c = classify(rel, cfg.purge_ok, cfg.allow_paths, cfg.excludes)
                     (allowed if c == "allow" else denied).append(rel)
+                    full = os.path.join(src, rel)
+                    if c == "allow" and (os.path.islink(full) or not os.path.isdir(full)):
+                        files.append(rel)
             log.line(f"# {node} {root}: restore {len(allowed)} units; held back {len(denied)}")
-            log.line("  1. dry run: " + shlex.join(rsync_push_cmd(host_of(cfg, node), root, src, allowed, denied, cfg.cipher, True, ssh_opts(cfg))))
-            log.line("  2. real:    " + shlex.join(rsync_push_cmd(host_of(cfg, node), root, src, allowed, denied, cfg.cipher, False, ssh_opts(cfg))))
+            log.line("  1. dry run: " + shlex.join(rsync_push_cmd(host_of(cfg, node), root, src, allowed, denied, cfg.cipher, True, ssh_opts(cfg), files)))
+            log.line("  2. real:    " + shlex.join(rsync_push_cmd(host_of(cfg, node), root, src, allowed, denied, cfg.cipher, False, ssh_opts(cfg), files)))
     log.line("After: re-run this tool with --verify-only to compare node and copy, then start the workloads.")
     log.line("Ownership: rsync -aHAX --numeric-ids on both ends; the copy keeps uid/gid only if lefford ran it as root.")
     return 0
@@ -794,17 +870,20 @@ def main(argv=None, today=None):
         rcs = {}
         if a.jobs == 1 or len(a.nodes) == 1:
             for n in a.nodes:
-                rcs[n] = do_node(n, cfg, today, log)
+                rcs[n] = safe_node(n, cfg, today, log)
         else:
             def one(n):
                 l = Log()
                 l.prefix = f"[{n}] "
-                return do_node(n, cfg, today, l)
+                return safe_node(n, cfg, today, l)
             with ThreadPoolExecutor(max_workers=a.jobs) as ex:
                 for n, rc in zip(a.nodes, ex.map(one, a.nodes)):
                     rcs[n] = rc
-        log.line("result: " + ", ".join(f"{n}={rc}" for n, rc in rcs.items()))
-        return max(rcs.values())
+        for n, rc in rcs.items():
+            log.line(f"result: {n}={rc}")
+        w = worst(rcs.values())
+        log.line(f"result: worst={w} (severity order 4, 7, 3, 6, 5, 8, 0)")
+        return w
     except Refuse as e:
         log.line(f"REFUSED: {e}")
         return e.code

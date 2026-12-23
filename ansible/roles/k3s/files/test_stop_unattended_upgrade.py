@@ -258,6 +258,21 @@ def test_lock_held_by_other_after_stop_fails(fx):
         holder.wait()
 
 
+def test_lock_held_by_other_and_nothing_stopped_skips_repair(fx):
+    holder = subprocess.Popen(["sleep", "30"])
+    try:
+        (fx.dir / "lock").write_text(str(holder.pid))
+        (fx.dir / "audit-bad").write_text("")
+        r = fx.run()
+        assert r.returncode == 0, r.stderr
+        assert r.stdout.strip() == "nothing to stop"
+        assert "skipping" in r.stderr
+        assert fx.calls("dpkg.log") == []             # neither --audit nor --configure ran
+    finally:
+        holder.kill()
+        holder.wait()
+
+
 def _stop_task():
     yaml = pytest.importorskip("yaml")
     tasks = yaml.safe_load((Path(__file__).parent.parent / "tasks" / "main.yml").read_text())

@@ -57,7 +57,7 @@ sys.stdout.write(e["out"]); sys.exit(e["rc"])
 
 CHANGES_SHIM = f"""#!{sys.executable}
 import os, sys
-open(os.environ["FAKE_LOG"], "a").write("changes:" + " ".join(sys.argv[1:]) + "\\n")
+open(os.environ["FAKE_LOG"], "a").write("changes:" + os.environ.get("COUNCIL_HOST", "") + " " + " ".join(sys.argv[1:]) + "\\n")
 sys.stdout.write(open(os.environ["FAKE_CHANGES"]).read())
 """
 
@@ -164,7 +164,7 @@ class Env:
         self.changes_py = tmp / "changes.py"
         self.changes_py.write_text(CHANGES_SHIM)
         self.changes_txt = tmp / "changes.txt"
-        self.changes_txt.write_text("no changes in the last 1 h\n")
+        self.changes_txt.write_text("chg-20261201-1000-0000 [over] lefford  2026-12-01T10:00:00+00:00..2026-12-01T11:00:00+00:00 | x: y | why: z | expect: -\n")
         self.log = tmp / "calls.log"
         self.log.write_text("")
         self.db: dict = {}
@@ -242,14 +242,14 @@ class Env:
         return self.log.read_text().splitlines()
 
     def pre(self, capsys, *argv, old=True, today="2026-12-23", step="4.3", phase="before-join", who=None, nodes=True):
-        args = ["--node", who or self.who, "--step", step, "--phase", phase, "--repo", str(self.repo), "--today", today,
+        args = ["--node", who or self.who, "--step", step, "--phase", phase, "--repo", str(self.repo),
                 "--changes-py", str(self.changes_py)]
         if old:
             args += ["--old-kubeconfig", str(self.old), "--old-nodes", str(len(OLD_NAMES))]
         args += list(argv)
         capsys.readouterr()
         try:
-            rc = PRE.main(args)
+            rc = PRE.main(args, today=date.fromisoformat(today))
         except SystemExit as e:
             rc = e.code
         return rc, capsys.readouterr()
@@ -291,7 +291,7 @@ def test_every_call_is_read_only_and_the_node_name_is_all_that_varies(env, capsy
             remote = c.split(":", 2)[2]
             assert remote in L.SSH_CMDS.values(), c
         else:
-            assert c.startswith("changes:list"), c
+            assert c.startswith("changes:lefford list --recent 720"), c
     assert not any("UNEXPECTED" in x for x in calls)
 
 
@@ -483,15 +483,23 @@ def test_date_window_has_no_override(env, capsys, reason):
     assert e.value.code == 1
 
 
-def test_today_flag_needs_the_test_env(env, capsys, monkeypatch):
+def test_today_flag_does_not_exist(env, capsys):
+    for script, extra in ((PRE, ["--phase", "before-join"]), (POST, ["--role", "server"])):
+        with pytest.raises(SystemExit) as e:
+            script.main(["--node", "harlton", "--step", "4.2", "--today", "2026-12-30", "--repo", str(env.repo)] + extra)
+        assert e.value.code == 1
+    assert env.calls() == []
+
+
+def test_env_today_only_with_the_test_switch(env, capsys, monkeypatch):
+    monkeypatch.setenv("GT_K3S_TODAY", "2026-12-28")
+    args = ["--node", "erenford", "--step", "4.3", "--phase", "before-drain", "--repo", str(env.repo), "--changes-py", str(env.changes_py)]
+    assert PRE.main(args) == 1 and status_of(capsys.readouterr().out, "gate.date") == "FAIL"
     monkeypatch.delenv("GT_K3S_TEST_TODAY")
-    rc, o = env.pre(capsys, today="2026-12-30")
-    assert rc == 1 and "for the tests only" in o.err and env.calls() == []
-    with pytest.raises(SystemExit):
-        POST.main(["--node", "harlton", "--step", "4.2", "--role", "server", "--today", "2026-12-30", "--repo", str(env.repo)])
+    PRE.main(args)                                   # the real date (Dec 2026 or later) is used: the env date is ignored
+    assert L.resolve_today() == date.today()
     monkeypatch.setenv("GT_K3S_TEST_TODAY", "0")
-    rc, o = env.pre(capsys, today="2026-12-30")
-    assert rc == 1
+    assert L.resolve_today() == date.today()
 
 
 @pytest.mark.parametrize("bad", ["2026-12-29", "2026-12-20", "2026-12-01"])
@@ -501,21 +509,22 @@ def test_purge_verified_before_dec_30_is_refused(env, capsys, bad):
 
 
 def test_postflight_44_without_purge_flag_is_refused_before_any_ssh(env, capsys):
-    argv = ["--node", "payne", "--step", "4.4", "--role", "server", "--repo", str(env.repo), "--today", "2027-01-05", "--timeout", "0"]
-    rc = POST.main(argv)
+    argv = ["--node", "payne", "--step", "4.4", "--role", "server", "--repo", str(env.repo), "--timeout", "0"]
+    TODAY = date(2027, 1, 5)
+    rc = POST.main(argv, today=TODAY)
     out = capsys.readouterr().out
     assert rc == 1 and status_of(out, "gate.weirwood_purge") == "FAIL" and env.calls() == []
-    rc = POST.main(argv + ["--weirwood-purge-verified", "2026-12-29"])
+    rc = POST.main(argv + ["--weirwood-purge-verified", "2026-12-29"], today=TODAY)
     assert rc == 1 and env.calls() == []
     capsys.readouterr()
-    POST.main(argv + ["--weirwood-purge-verified", "2026-12-30"])
+    POST.main(argv + ["--weirwood-purge-verified", "2026-12-30"], today=TODAY)
     assert status_of(capsys.readouterr().out, "gate.weirwood_purge") == "PASS"
-    POST.main(["--node", "payne", "--step", "4.4", "--role", "server", "--repo", str(env.repo), "--today", "2027-03-01", "--timeout", "0"])
+    POST.main(["--node", "payne", "--step", "4.4", "--role", "server", "--repo", str(env.repo), "--timeout", "0"], today=date(2027, 3, 1))
     assert status_of(capsys.readouterr().out, "gate.weirwood_purge") == "PASS"
 
 
 def test_date_window_applies_to_postflight(env, capsys):
-    rc = POST.main(["--node", "harlton", "--step", "4.2", "--role", "server", "--today", "2026-12-28", "--repo", str(env.repo)])
+    rc = POST.main(["--node", "harlton", "--step", "4.2", "--role", "server", "--repo", str(env.repo)], today=date(2026, 12, 28))
     assert rc == 1 and env.calls() == []
 
 
@@ -535,7 +544,7 @@ def test_node_injection_refused_before_anything_runs(env, capsys, bad):
 
 @pytest.mark.parametrize("flag,val", [("--ssh-target", "-oProxyCommand=x"), ("--ssh-target", "a b"), ("--ssh-target", "x;y"),
                                       ("--seaweedfs-down", "a;b"), ("--weirwood-purge-verified", "tomorrow"), ("--change-id", "x; rm"),
-                                      ("--today", "2026-13-40")])
+                                      ])
 def test_other_args_validated(env, capsys, flag, val):
     try:
         code = PRE.main(["--node", "erenford", "--step", "4.3", "--phase", "before-join", flag, val, "--repo", str(env.repo)])
@@ -661,13 +670,55 @@ def test_change_id_must_be_the_one_open_and_name_the_node(env, capsys):
     assert status_of(o.out, "changes.one_open") == "FAIL" and "not erenford" in o.out
     env.set_changes(ch(state="over"))
     rc, o = env.pre(capsys, "--change-id", "chg-20261223-1500-ab12")
-    assert status_of(o.out, "changes.one_open") == "FAIL" and "is not open" in o.out
+    assert status_of(o.out, "changes.one_open") == "FAIL" and "is over, it must be open" in o.out
 
 
 def test_change_id_plus_a_second_open_change_stops(env, capsys):
     env.set_changes(ch(), ch("chg-9999-zzzz", nodes="dalt"))
     rc, o = env.pre(capsys, "--change-id", "chg-20261223-1500-ab12")
     assert status_of(o.out, "changes.one_open") == "FAIL" and "chg-9999-zzzz" in o.out
+
+
+REAL_LOG_SHIM = f"""#!{sys.executable}
+import os, sys
+if os.environ.get("COUNCIL_HOST") == "lefford":
+    print(open(os.environ["FAKE_CHANGES"]).read(), end="")      # the real log
+else:
+    print("no changes in the last " + sys.argv[-1] + " h")        # the per-user empty log
+"""
+
+
+def test_changes_py_is_run_with_the_lefford_log(env, capsys):
+    env.changes_py.write_text(REAL_LOG_SHIM)
+    env.set_changes(ch("chg-20261223-0900-ffff", nodes="dalt"))
+    stop(env, capsys, "changes.one_open")                     # sees the other open change only because COUNCIL_HOST=lefford is set
+    assert "COUNCIL_HOST=lefford" in env.pre(capsys)[1].out
+    assert "COUNCIL_HOST" not in os.environ or os.environ["COUNCIL_HOST"] != "lefford"      # only the child got it
+
+
+def test_empty_change_log_is_a_skip_not_a_pass(env, capsys):
+    env.set_changes("no changes in the last 720 h")
+    rc, o = env.pre(capsys)
+    assert status_of(o.out, "changes.one_open") == "SKIP" and "wrong (per-user, empty) log" in o.out and rc == 2
+    rc, o = env.pre(capsys, "--changes-empty-ok")
+    assert status_of(o.out, "changes.one_open") == "PASS" and rc == 0
+
+
+def test_read_changes_helper_is_reusable(env):
+    recs, why = L.read_changes(env.changes_py)
+    assert why == "" and recs[0]["id"] == "chg-20261201-1000-0000"
+    env.set_changes("no changes in the last 720 h")
+    assert L.read_changes(env.changes_py) == ([], "")
+    env.set_changes("garbage")
+    assert L.read_changes(env.changes_py)[0] is None
+
+
+@pytest.mark.parametrize("line,why", [(ch(state="grace"), "is grace, it must be open"), (ch(state="overdue"), "is overdue, it must be open"),
+                                       (ch(system="lefford"), "not goldentooth")])
+def test_change_id_must_be_open_goldentooth(env, capsys, line, why):
+    env.set_changes(line)
+    rc, o = env.pre(capsys, "--change-id", "chg-20261223-1500-ab12")
+    assert status_of(o.out, "changes.one_open") == "FAIL" and why in o.out
 
 
 def test_changes_list_broken_or_unparseable_stops(env, capsys):
@@ -842,10 +893,10 @@ def test_failure_beats_skip(env, capsys):
 
 
 def test_old_count_without_old_nodes_is_skip(env, capsys):
-    args = ["--node", "erenford", "--step", "4.3", "--phase", "before-join", "--repo", str(env.repo), "--today", "2026-12-23",
+    args = ["--node", "erenford", "--step", "4.3", "--phase", "before-join", "--repo", str(env.repo),
             "--changes-py", str(env.changes_py), "--old-kubeconfig", str(env.old)]
     capsys.readouterr()
-    rc = PRE.main(args)
+    rc = PRE.main(args, today=date(2026, 12, 23))
     out = capsys.readouterr().out
     assert status_of(out, "old.node_count") == "SKIP" and rc == 2
 
@@ -925,6 +976,25 @@ def test_watchdog_alert_is_printed_never_run(env, capsys):
     assert not any("alerts" in c for c in env.calls())
 
 
+def test_attendant_lines_follow_the_step(env, capsys):
+    rc, o = env.pre(capsys, "--weirwood-purge-verified", "2026-12-30", today="2027-01-05", step="4.4", who="payne", phase="before-drain")
+    assert "on lefford: sudo systemctl start gt-etcd-snapshot.service" in o.out and "talosctl etcd snapshot" not in o.out
+    snap = [l for l in o.out.splitlines() if "attendant cmd: kubectl --kubeconfig" in l and "weirwood-backup" in l]
+    assert snap and "only if" not in snap[0]
+    env.new_nodes.append(node("payne", "10.4.0.25", True))
+    env.sync_nodes()
+    rc, o = env.pre(capsys, "--weirwood-purge-verified", "2026-12-30", today="2027-01-05", step="4.5", who="payne", phase="before-drain")
+    lines = [l for l in o.out.splitlines() if "attendant cmd:" in l]
+    assert len(lines) == 2 and all("--kubeconfig" not in l and "--context goldentooth-k3s" in l for l in lines if "kubectl" in l)
+    assert any("only if a weirwood snapshot is still required; after the purge there should be none: ask the Works" in l for l in lines)
+    assert "gt-etcd-snapshot" not in o.out and "[MANUAL] attendant.etcd_snapshot" not in o.out
+
+
+def test_manual_lines_alone_never_make_exit_2(env, capsys):
+    rc, o = env.pre(capsys, "--changes-empty-ok")
+    assert rc == 0 and "[MANUAL] attendant.watchdog_alert" in o.out
+
+
 def test_json_output(env, capsys):
     rc, o = env.pre(capsys, "--json", old=False)
     d = json.loads(o.out)
@@ -956,13 +1026,13 @@ class PostEnv:
         self.node = node_
 
     def run(self, capsys, *argv, step="4.3", old=False, today="2026-12-23"):
-        a = ["--node", self.name, "--step", step, "--role", self.role, "--repo", str(self.e.repo), "--today", today,
+        a = ["--node", self.name, "--step", step, "--role", self.role, "--repo", str(self.e.repo),
              "--timeout", "0", "--interval", "0", "--expect-servers", "3" if self.role == "agent" else "4"]
         if old:
             a += ["--old-kubeconfig", str(self.e.old), "--old-nodes", str(len(OLD_NAMES) - 1)]
         capsys.readouterr()
         try:
-            rc = POST.main(a + list(argv))
+            rc = POST.main(a + list(argv), today=date.fromisoformat(today))
         except SystemExit as e:
             rc = e.code
         return rc, capsys.readouterr().out

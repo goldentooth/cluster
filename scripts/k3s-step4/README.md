@@ -11,13 +11,13 @@ shell, and `--node` must match `^[a-z][a-z0-9]{1,23}$` before anything runs. The
 
 Other flags: `--weirwood-purge-verified DATE` (2026-12-30 <= DATE <= today), `--seaweedfs-down a,b`, `--rejoin`, `--expect-servers N`,
 `--ssh-target ALIAS`, `--repo DIR` (default: this repo), `--changes-py PATH` (or env `GT_CHANGES_PY`; default
-`~/Projects/ndouglas/small-council/infra/changes/changes.py`), `--today YYYY-MM-DD` (tests only: refused unless env `GT_K3S_TEST_TODAY=1`). `--ssh-target` is accepted only if it equals the node name or the node's inventory `ansible_host` IP. There is no date-window override: Dec 27-29 2026 is refused in both scripts.
+`~/Projects/ndouglas/small-council/infra/changes/changes.py`), `--changes-empty-ok`. There is no `--today` flag: tests inject the date with `main(argv, today=...)`, or env `GT_K3S_TODAY` which counts only when `GT_K3S_TEST_TODAY=1`. `--inventory-extra FILE` (repeatable, inside the repo) overlays a second inventory like `ansible -i a -i b`; it is for **before-join only**: with `--phase before-drain` the overlay puts the node in k3s_* and `inventory.groups` FAILs by design. `--ssh-target` is accepted only if it equals the node name or the node's inventory `ansible_host` IP. There is no date-window override: Dec 27-29 2026 is refused in both scripts.
 
 ## Exit status
 
 | exit | meaning |
 |---|---|
-| 0 | every check passed (MANUAL lines are still the attendant's: the last line counts them) |
+| 0 | every check passed. MANUAL lines never cause exit 2 (only SKIP does) and never turn a pass into a failure; the last line counts them so they are not forgotten |
 | 1 | a check failed, or the call was refused (bad node, bad argument, gate): STOP. Usage errors are 1, never 2 |
 | 2 | nothing failed but something was SKIPped (no old-cluster kubeconfig, no `--old-nodes`, reservation not derivable): **not a pass** |
 
@@ -37,7 +37,7 @@ and netbooted, or for the Pi 5s kubelet is stopped; the node is reachable). Per-
 | gate.date | Not Dec 27-29 2026 (Weirwood analysis run). No override exists (the postflight too). | Leave the cluster alone. |
 | gate.weirwood_purge | 4.4/4.5 refused before 2027-03-01 unless `--weirwood-purge-verified DATE` with 2026-12-30 <= DATE <= today (a purge cannot be verified before the analysis run ends). Postflight has the same gate, so no ssh to a Pi 5 happens without it: 4.4 takes SeaweedFS, Weirwood's only backups, down. | Do not touch any Pi 5. |
 | gate.seaweedfs_two_down | 4.4/4.5: refused if another SeaweedFS storage node (manderly, norcross, oakheart, payne) is given in `--seaweedfs-down`. State is input because the gate must work without a cluster. | Bring the other node back first. |
-| changes.one_open | `changes.py list --recent 1`; no goldentooth* change `open` or `overdue` (`grace` and other systems are ignored). With `--change-id`: exactly that one is open and names the node. Format is the real `describe()` line; a test pins it to the real changes.py. | Another change is in progress or yours is not recorded. |
+| changes.one_open | Runs `changes.py list --recent 720` with `COUNCIL_HOST=lefford` in its environment: changes.py reads the real log (`/var/lib/council-governor/changes.jsonl`) only then, otherwise a per-user log that is normally empty and prints 'no changes' (it has no `--log` option). No goldentooth* change `open` or `overdue` (`grace`, `over` and other systems are ignored). **An empty result (no record at all in 720 h) is a SKIP**, since it is what the wrong log looks like; `--changes-empty-ok` accepts it. With `--change-id`: that change must exist, be a goldentooth* system, be state `open` (not overdue/grace/over), name the node, and be the only one open. Format pinned to the real `describe()` by a test. The helper is `gt_k3s_lib.read_changes(changes_py=None, cmds=None) -> (records | None, problem)`, reusable by gt_pi5_copy.py. | Another change is in progress, yours is not open, or the log can't be trusted. |
 | repo.pin | `k3s_version` read from `ansible/roles/k3s/defaults/main.yml`. | Fix `--repo`. |
 | inventory.groups | before-drain: node must not already be in `pi4` (4.3: `site.yml` runs `hosts: pi5:pi4` Ubuntu roles, wrong on a Talos node) or in any `k3s_*` group. 4.5: the Pi 5 must already be in its role's k3s group (4.4 put it there). 4.4 before-join needs the node in the inventory before the Pi 5 is touched (the inventory PR comes first); 4.4 before-drain needs it not yet in k3s_*. before-join (4.3): node in `pi4` (Pi 4) and in the expected `k3s_agents`/`k3s_servers` (4.3: agents; 4.4: norcross, oakheart, payne servers, manderly agent), not the other one. | Fix `ansible/inventory.yml` in a PR first. |
 | inventory.ip | before-join, Pi 4: inventory `ansible_host` equals the reservation derived from `goldentooth_pi4_macs` order plus the comment "dalt .13 ... lipps .21" (best effort; SKIP if the table does not fit the comment). | Wrong IP or changed reservation. |
@@ -70,7 +70,7 @@ and netbooted, or for the Pi 5s kubelet is stopped; the node is reachable). Per-
 | old.flux | All Flux Kustomizations Ready. | Quiet the old cluster first. |
 | old.seaweed_down | 4.4: no other storage node NotReady or cordoned in the old cluster. | Same two-down rule. |
 | old.node_gone | 4.5: node no longer in the old cluster. | 4.4 unfinished. |
-| attendant.* | MANUAL, printed not run: Watchdog-only alert (needs Prometheus/Alertmanager), weirwood snapshot job (4.4/4.5; it creates a Job, so not for a read-only script), SeaweedFS `volume.list`, etcd snapshot (4.4). Without `--old-kubeconfig` all `old.*` checks are SKIP "old cluster not checked". | Run them by hand. |
+| attendant.* | MANUAL, printed not run: Watchdog-only alert (needs Prometheus/Alertmanager), weirwood snapshot job (4.4 against the old cluster; in 4.5 the Job runs in the new cluster (`--context goldentooth-k3s`) and the line says it is needed only if a snapshot is still required: after the purge there should be none, ask the Works; it creates a Job, so not for a read-only script), SeaweedFS `volume.list`, etcd snapshot (4.4: `sudo systemctl start gt-etcd-snapshot.service` on lefford). Without `--old-kubeconfig` all `old.*` checks are SKIP "old cluster not checked". | Run them by hand. |
 
 ## Postflight checks (`--role agent|server`, steps 4.2-4.5)
 
@@ -86,7 +86,7 @@ Any FAIL: stop; rollback is stopping k3s on the node (plan 4.0).
 ## Things to know
 
 - ssh uses the alias in `~/.ssh/config` (or `--ssh-target`). Today the config lists only dalt, harlton and jast; add erenford, karstark, lipps (User nathan, the goldentooth key) before a before-join run. After a netboot reinstall the host key changes (see `group_vars/pi4.yml`); that shows as `node.reach` FAIL.
-- `changes.py list` reads the log on the machine it runs on. Changes are opened on the Mac and copied to lefford: run the preflight where the log is current.
+- The change log: run the preflight where `/var/lib/council-governor/changes.jsonl` is current (lefford, which receives every change). Elsewhere the log is empty and `changes.one_open` is SKIP (exit 2), by design.
 - A fresh agent has no DaemonSet pods on it; the cross-node test is the real proof of the pod network.
 - Tests: `uv run --with pytest pytest scripts/k3s-step4 -q` (about 2 min: each case spawns shim processes). Shims for `kubectl`, `ssh` and `changes.py` answer from a canned table and log every call; the tests assert every call is a read and that nothing unexpected is asked.
 
@@ -107,7 +107,7 @@ Goldentooth preflight: step 4.3, erenford, before-drain, today 2026-12-23
 [PASS  ] gate.seaweedfs_two_down: down now (input): none
            expected: no two SeaweedFS storage nodes (manderly, norcross, oakheart, payne) down at once
 [PASS  ] changes.one_open: no goldentooth change open (no --change-id given)
-           cmd: /usr/bin/python3 /home/council/Projects/ndouglas/small-council/infra/changes/changes.py list --recent 1
+           cmd: COUNCIL_HOST=lefford /usr/bin/python3 /home/council/Projects/ndouglas/small-council/infra/changes/changes.py list --recent 720
            expected: no other goldentooth change open or overdue; with --change-id: exactly that one is open and names this node
 [PASS  ] repo.pin: v1.36.8+k3s1
            cmd: read ansible/roles/k3s/defaults/main.yml
@@ -131,7 +131,7 @@ Goldentooth preflight: step 4.3, erenford, before-drain, today 2026-12-23
            cmd: read ansible/roles/k3s/defaults/main.yml
            cmd: kubectl --context goldentooth-k3s --request-timeout=20s get nodes -o json   [answer reused]
            expected: every node's kubelet version == k3s_version in the role
-[PASS  ] new.kubevip_leases: plndr-cp-lock=jast (renewed 1s ago), plndr-svcs-lock=jast (renewed 1s ago)
+[PASS  ] new.kubevip_leases: plndr-cp-lock=jast (renewed 1s ago), plndr-svcs-lock=jast (renewed 2s ago)
            cmd: kubectl --context goldentooth-k3s --request-timeout=20s get nodes -o json   [answer reused]
            cmd: kubectl --context goldentooth-k3s --request-timeout=20s get lease -n kube-system plndr-cp-lock -o json
            cmd: kubectl --context goldentooth-k3s --request-timeout=20s get lease -n kube-system plndr-svcs-lock -o json
@@ -224,7 +224,7 @@ Goldentooth postflight: step 4.2, harlton as server, today 2026-12-23
 [PASS  ] node.os: 26.04
            cmd: ssh -o BatchMode=yes -o ConnectTimeout=8 -- harlton 'cat /etc/os-release'
            expected: VERSION_ID per step (26.04; Pi 5s 25.10 until 4.5)
-[PASS  ] node.uptime: up 2.3 h; journal boots: 3
+[PASS  ] node.uptime: up 2.6 h; journal boots: 3
            cmd: ssh -o BatchMode=yes -o ConnectTimeout=8 -- harlton 'cat /proc/uptime'
            cmd: ssh -o BatchMode=yes -o ConnectTimeout=8 -- harlton 'journalctl --list-boots --no-pager'
            expected: uptime and boot count printed (a reboot test reads these before and after)

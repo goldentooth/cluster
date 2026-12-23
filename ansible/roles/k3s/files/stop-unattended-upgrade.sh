@@ -100,7 +100,10 @@ if [ "$changed" = 1 ]; then
 fi
 
 # 3. an interrupted dpkg leaves packages half-configured
-if [ -n "$("$DPKG" --audit 2>/dev/null)" ]; then
+# (not while someone else holds the lock: dpkg would fail on it, and that is not ours to wait for)
+if lock_held; then
+    log "dpkg lock held by another process; skipping the dpkg --audit repair"
+elif [ -n "$("$DPKG" --audit 2>/dev/null)" ]; then
     log "dpkg --audit reports a problem; dpkg --configure -a"
     "$DPKG" --configure -a --force-confold >&2 || { log "dpkg --configure -a failed"; exit 1; }
     repaired=1

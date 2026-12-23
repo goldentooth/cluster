@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import textwrap
+import time
 
 import pytest
 
@@ -79,26 +80,42 @@ def env(tmp_path, monkeypatch):
     w(lh / "gt-netboot/tftp/x", b"x")
     w(lh / "k3s/server/db", b"etcd")
     stub = tmp_path / "changes_stub.py"
-    stub.write_text("import sys\nprint(open(%r).read(), end='')\n" % str(tmp_path / "changes.txt"))
-    def set_changes(line=None, nodes="manderly,norcross,oakheart,payne", state="open", cid=CHG):
+    stub.write_text("import os\n"
+                    "if os.environ.get('COUNCIL_HOST') == 'lefford':\n"
+                    "    print(open(%r).read(), end='')\n"
+                    "else:\n"
+                    "    print('no changes in the last 168 h')\n" % str(tmp_path / "changes.txt"))
+    def set_changes(line=None, nodes="manderly,norcross,oakheart,payne", state="open", cid=CHG, system="goldentooth"):
         (tmp_path / "changes.txt").write_text(
             line if line is not None else
-            f"{cid} [{state}] goldentooth {nodes} 2026-12-26T09:00..2026-12-26T12:00 | Rook: x | why: y | expect: -\n")
+            f"{cid} [{state}] {system} {nodes} 2026-12-26T09:00..2026-12-26T12:00 | Rook: x | why: y | expect: -\n")
     set_changes()
     ident = tmp_path / "id_test"
     ident.write_text("not a key")
     dest = tmp_path / "dest"
     dest.mkdir()
+    monkeypatch.setattr(gt, "OLD_CLUSTER_PROCS", ["gtkubelet*"])      # this host runs containerd for its own reasons
+
+    def age():
+        old = time.time() - 3600
+        for dp, dn, fn in os.walk(node):
+            for n in fn + dn:
+                f = os.path.join(dp, n)
+                if os.lstat(f).st_mtime > time.time() - 1800:       # only what is fresh: re-aging would change mtimes
+                    os.utime(f, (old, old), follow_symlinks=False)
+    age()
     monkeypatch.setattr(gt, "free_bytes", lambda p: 10**12)
 
     class E:
         pass
     e = E()
     e.tmp, e.log, e.lh, e.opt, e.dest, e.w = tmp_path, log, lh, opt, dest, w
-    e.set_changes, e.ident, e.stub = set_changes, ident, stub
+    e.set_changes, e.ident, e.stub, e.age, e.node = set_changes, ident, stub, age, node
 
     def run(*args, today=None, nodes=("manderly",), change=CHG, dest_arg=None, nonroot=True, capsys=None,
-            known_hosts=True, changes_py=True):
+            known_hosts=True, changes_py=True, age_first=True):
+        if age_first and "--quiesced" in args:
+            age()
         if today is None:
             moving = any(a in args for a in ("--go", "--restore-plan", "--verify-only"))
             today = AFTER_HOLD if moving else OK_DAY
@@ -595,7 +612,7 @@ def test_change_must_be_open_and_name_the_node(env, capsys):
     env.set_changes(nodes="norcross,oakheart")
     assert env.run() == 2 and "does not name" in capsys.readouterr().out
     env.set_changes(cid="chg-20261226-0900-0000")
-    assert env.run() == 2 and "not among the open" in capsys.readouterr().out
+    assert env.run() == 2 and "not among the change records" in capsys.readouterr().out
     env.set_changes(line="")
     assert env.run("--go") == 2
     assert env.run(changes_py=False) in (0, 2)       # default path: may or may not exist here
@@ -670,3 +687,128 @@ def test_wording_lists_names_but_reads_no_contents(env, capsys):
     assert env.run() == 0
     out = capsys.readouterr().out
     assert "top-level names are listed" in out and "not listed, sized" not in out
+
+
+# ------------------------------------------------------------------ round two
+def test_change_check_runs_changes_py_with_council_host_lefford(env, monkeypatch):
+    monkeypatch.delenv("COUNCIL_HOST", raising=False)
+    assert env.run() == 0                                   # the stub shows records only with COUNCIL_HOST=lefford
+
+
+def test_no_change_records_at_all_is_an_error_that_explains(env, capsys):
+    env.set_changes(line="no changes in the last 168 h\n")
+    assert env.run() == 2
+    out = capsys.readouterr().out
+    assert "no change records at all" in out and "COUNCIL_HOST=lefford" in out
+
+
+def test_change_system_must_be_goldentooth_and_state_exactly_open(env, capsys):
+    env.set_changes(system="hellholt")
+    assert env.run() == 2 and "not goldentooth" in capsys.readouterr().out
+    env.set_changes(system="goldentooth-k3s")
+    assert env.run() == 0
+    for st in ("grace", "over", "overdue"):
+        env.set_changes(state=st)
+        assert env.run() == 2
+
+
+def test_default_old_cluster_proc_patterns_cover_kubelet_and_containerd_shims():
+    pats = ["kubelet", "containerd*"]
+    import fnmatch
+    assert all(any(fnmatch.fnmatchcase(n, p) for p in gt.OLD_CLUSTER_PROCS) for n in ("kubelet", "containerd", "containerd-shim"))
+    assert pats[0] in gt.OLD_CLUSTER_PROCS
+
+
+def test_quiesced_refused_while_an_old_cluster_process_runs(env, tmp_path, capsys):
+    exe = tmp_path / "gtkubelet"
+    shutil.copy("/bin/sleep", exe)
+    p = subprocess.Popen([str(exe), "30"])
+    try:
+        time.sleep(0.3)
+        assert env.run("--go", "--quiesced") == 7
+        out = capsys.readouterr().out
+        assert "old-cluster processes" in out and "gtkubelet" in out
+        assert not any(l.startswith("rsync ") for l in env.shimlog().splitlines())
+        assert env.run("--go") == 0                          # a live pass does not care
+    finally:
+        p.kill(); p.wait()
+    assert env.run("--go", "--quiesced") == 0
+
+
+def test_quiesced_refused_when_an_allowed_unit_changed_in_the_last_two_minutes(env, capsys):
+    env.age()
+    env.w(env.lh / "local-path-provisioner/pvc-aaa_monitoring_prometheus/chunks/0003", b"fresh")
+    assert env.run("--go", "--quiesced", age_first=False) == 7
+    out = capsys.readouterr().out
+    assert "modified in the last 2 min" in out
+    assert not any(l.startswith("rsync ") for l in env.shimlog().splitlines())
+    # activity in a held-back SeaweedFS dir is neither looked at nor a reason
+    env.age()
+    env.w(env.lh / "object_store/2.dat", b"fresh")
+    assert env.run("--go", "--quiesced", age_first=False) == 0
+    scans = [l for l in env.shimlog().splitlines() if "-mmin" in l]
+    assert scans and not any("object_store" in l for l in scans)
+
+
+def test_worst_by_severity_never_hides_4_or_7():
+    assert gt.worst([8, 0, 5]) == 5
+    assert gt.worst([5, 8, 4]) == 4
+    assert gt.worst([8, 7, 5]) == 7
+    assert gt.worst([3, 6, 5]) == 3 and gt.worst([6, 5]) == 6 and gt.worst([0, 8]) == 8
+    assert gt.worst([0, 0]) == 0
+
+
+@pytest.mark.parametrize("jobs", ["1", "2"])
+def test_each_node_reports_and_a_failure_does_not_discard_the_others(env, monkeypatch, capsys, jobs):
+    codes = {"manderly": 8, "norcross": "refuse", "oakheart": 4, "payne": 5}
+
+    def fake(node, cfg, today, log):
+        c = codes[node]
+        if c == "refuse":
+            raise gt.Refuse("disk full on norcross", code=3)
+        return c
+    monkeypatch.setattr(gt, "do_node", fake)
+    rc = env.run("--jobs", jobs, nodes=("manderly", "norcross", "oakheart", "payne"))
+    out = capsys.readouterr().out
+    assert rc == 4
+    for n, v in (("manderly", 8), ("norcross", 3), ("oakheart", 4), ("payne", 5)):
+        assert f"result: {n}={v}" in out
+    assert "result: worst=4" in out and "disk full on norcross" in out
+    codes.update(oakheart=0)
+    assert env.run("--jobs", jobs, nodes=("manderly", "norcross", "oakheart", "payne")) == 3
+
+
+def test_unexpected_error_in_one_node_is_a_result_not_a_crash(env, monkeypatch, capsys):
+    def fake(node, cfg, today, log):
+        if node == "norcross":
+            raise OSError("boom")
+        return 0
+    monkeypatch.setattr(gt, "do_node", fake)
+    assert env.run(nodes=("manderly", "norcross")) == 6
+    assert "result: manderly=0" in capsys.readouterr().out
+
+
+def test_filter_escaping_and_file_units():
+    assert gt.glob_esc("pvc-[x]_a*b?c\\d") == "pvc-\\[x\\]_a\\*b\\?c\\\\d"
+    args = gt.filter_args(["local-path-provisioner/pvc-[x]_a_b", "notes.txt"], ["pvc-*"], files=["notes.txt"])
+    assert "--include=/local-path-provisioner/pvc-\\[x\\]_a_b/***" in args
+    assert "--include=/notes.txt" in args and "--include=/notes.txt/***" not in args
+    assert "--exclude=/pvc-\\*" in args
+
+
+def test_real_rsync_copies_bracket_named_and_file_units_literally(env, capsys):
+    env.w(env.lh / "pvc-[x]_a_b/f", b"bracket")
+    env.w(env.lh / "pvc-x_a_b/g", b"sibling")
+    env.w(env.lh / "notes.txt", b"a loose file")
+    env.age()
+    assert env.run("--go", "--quiesced", "--allow-path", "notes.txt", "--exclude", "pvc-x_*") == 0
+    got = tree(env.copied())
+    assert any(p.endswith("longhorn/pvc-[x]_a_b/f") for p in got)
+    assert any(p.endswith("longhorn/notes.txt") for p in got)
+    assert not any("pvc-x_a_b" in p for p in got)          # the glob [x] did not leak onto the sibling
+    assert "VERIFIED" in capsys.readouterr().out
+    # and the undo carries the same escaping
+    assert env.run("--restore-plan", "--allow-path", "notes.txt", "--exclude", "pvc-x_*") == 0
+    out = capsys.readouterr().out
+    assert "--include=/notes.txt " in out and "--include=/notes.txt/***" not in out
+    assert "pvc-\\[x\\]_a_b/***" in out

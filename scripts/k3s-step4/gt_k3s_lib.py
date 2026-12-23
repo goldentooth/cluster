@@ -89,10 +89,13 @@ def iso_date(s: str) -> date:
         raise argparse.ArgumentTypeError(f"{s!r} is not a YYYY-MM-DD date")
 
 
-def test_today(s: str) -> date:
-    if os.environ.get("GT_K3S_TEST_TODAY") != "1":
-        raise argparse.ArgumentTypeError("--today is for the tests only (needs GT_K3S_TEST_TODAY=1)")
-    return iso_date(s)
+def resolve_today(today: date | None = None) -> date:
+    """main(argv, today=...) injects the date in code; env GT_K3S_TODAY counts only with GT_K3S_TEST_TODAY=1. No CLI flag."""
+    if today is not None:
+        return today
+    if os.environ.get("GT_K3S_TEST_TODAY") == "1" and os.environ.get("GT_K3S_TODAY"):
+        return date.fromisoformat(os.environ["GT_K3S_TODAY"])
+    return date.today()
 
 
 def node_list(s: str) -> list[str]:
@@ -123,7 +126,6 @@ def add_common_args(ap: argparse.ArgumentParser, steps: list[str]) -> None:
     ap.add_argument("--seaweedfs-down", type=node_list, default=[], metavar="N1,N2", help="SeaweedFS storage nodes currently down")
     ap.add_argument("--ssh-target", type=ssh_target, help="ssh host name or alias (default: the node name)")
     ap.add_argument("--expect-servers", type=int, metavar="N")
-    ap.add_argument("--today", type=test_today, default=None, help=argparse.SUPPRESS)
     ap.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[2], help="the cluster repo (inventory, group_vars, roles/k3s)")
     ap.add_argument("--inventory-extra", action="append", default=[], metavar="FILE",
                     help="an overlay inventory merged over ansible/inventory.yml, like a second `ansible -i` (e.g. ansible/inventory-4.3.yml); repeatable")
@@ -260,10 +262,10 @@ def render(title: str, results: list[Result], not_applicable: list[str], as_json
 
 # ---------------------------------------------------------------- running commands
 
-def run(argv: list[str], timeout: float = 30) -> tuple[int, str]:
+def run(argv: list[str], timeout: float = 30, env: dict | None = None) -> tuple[int, str]:
     """argv only, never a shell. Returns (rc, stdout or stderr); a timeout or a missing binary is rc 124 / 127."""
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL, env=env)
     except subprocess.TimeoutExpired:
         return 124, "timed out"
     except OSError as e:
@@ -282,7 +284,7 @@ class Ctx:
     def __init__(self, args, repo: Path | None = None, today: date | None = None):
         self.a = args
         self.repo = Path(args.repo if repo is None else repo)
-        self.today = today or args.today or date.today()
+        self.today = resolve_today(today)
         self.node = args.node
         self.cmds: list[str] = []
         self.memo: dict = {}
@@ -545,6 +547,37 @@ def parse_changes(text: str) -> list[dict]:
             out.append({"id": m.group(1), "state": m.group(2), "system": m.group(3),
                         "nodes": [n for n in m.group(4).split(",") if n], "line": line})
     return out
+
+
+DEFAULT_CHANGES = Path.home() / "Projects/ndouglas/small-council/infra/changes/changes.py"
+CHANGES_RECENT_HOURS = 720
+
+
+def read_changes(changes_py: str | Path | None = None, cmds: list[str] | None = None) -> tuple[list[dict] | None, str]:
+    """The one way to read the change log (shared with gt_pi5_copy.py: `gt_k3s_lib.read_changes`).
+
+    changes.py picks /var/lib/council-governor/changes.jsonl only when COUNCIL_HOST=lefford is in ITS environment;
+    otherwise it reads a per-user, normally empty log and says 'no changes'. It has no --log option, so the
+    environment is set here. Returns (records, problem): records is a list (maybe empty) of parse_changes() dicts
+    (state open|overdue|grace|over, system, nodes, id, line), or None with a reason when it could not run.
+    An EMPTY list over the last 720 h means the log is probably the wrong one: callers must not treat it as 'nothing open'."""
+    path = Path(os.environ.get("GT_CHANGES_PY") or changes_py or DEFAULT_CHANGES)
+    argv = [sys.executable, str(path), "list", "--recent", str(CHANGES_RECENT_HOURS)]
+    env = {**os.environ, "COUNCIL_HOST": "lefford"}
+    if cmds is not None:
+        cmds.append("COUNCIL_HOST=lefford " + shlex.join(argv))
+    rc, out = run(argv, 30, env=env)
+    if rc != 0:
+        return None, f"changes.py list failed (rc {rc}): {out.strip()[:150]}"
+    recs = parse_changes(out)
+    if not recs and "no changes in the last" not in out:
+        return None, "changes.py list printed nothing I can parse (format changed?)"
+    return recs, ""
+
+
+EMPTY_LOG_WHY = ("changes.py list shows no record at all in the last 720 h: that is what the wrong (per-user, empty) log looks like, "
+                 "and this script cannot tell it from a quiet cluster. Run where /var/lib/council-governor/changes.jsonl is current "
+                 "(lefford), or pass --changes-empty-ok to accept an empty log")
 
 
 def finish(reg: Registry, ctx: Ctx, title: str, meta: dict) -> int:

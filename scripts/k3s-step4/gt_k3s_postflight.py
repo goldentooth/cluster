@@ -257,9 +257,9 @@ def build_parser():
     return ap
 
 
-def main(argv=None) -> int:
+def main(argv=None, today=None) -> int:
     a = build_parser().parse_args(argv)
-    ctx = Ctx(a)
+    ctx = Ctx(a, today=today)
     bad = L.validate_ssh_target(ctx)
     if bad:
         print(f"REFUSED: {bad}", file=sys.stderr)

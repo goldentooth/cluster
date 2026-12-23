@@ -1,0 +1,5 @@
+# PROPOSAL (assumption A3), not verified: put the k3s data dir (etcd, containerd images, pod manifests) on
+# the Pi 5s' NVMe instead of the SD. Before this is used, on a Pi 5 run `findmnt /var/lib/longhorn` and
+# confirm it is the NVMe mount (and that the unit orders after it: RequiresMountsFor= in the unit template).
+# The subdirectory keeps k3s out of Longhorn's own paths; teardown.yml wipes only this subtree.
+k3s_data_dir: /var/lib/longhorn/k3s

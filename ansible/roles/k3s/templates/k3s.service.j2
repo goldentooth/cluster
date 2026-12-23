@@ -4,6 +4,10 @@ Description=k3s {{ k3s_role }} ({{ k3s_version }})
 Documentation=https://docs.k3s.io
 Wants=network-online.target time-sync.target
 After=network-online.target time-sync.target
+{% if k3s_data_dir != '/var/lib/rancher/k3s' %}
+# orders k3s after the mount that holds a non-default data dir (the Pi 5 NVMe)
+RequiresMountsFor={{ k3s_data_dir }}
+{% endif %}
 
 [Service]
 Type=notify

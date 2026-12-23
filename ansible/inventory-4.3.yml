@@ -1,0 +1,18 @@
+# 4.3 overlay (plans/goldentooth-k3s-step4.md): the three Talos Pi 4 workers that join as k3s agents.
+# NOT loaded by default (ansible.cfg points at inventory.yml only). Use it for one node at a time, only
+# after that node's card is swapped and it has netbooted Ubuntu:
+#   ansible-playbook -i inventory.yml -i inventory-4.3.yml site.yml --limit <node>
+# While a node is still Talos it must NOT be in the pi4 group: site.yml's `hosts: pi5:pi4` Ubuntu plays
+# would try to ssh into it. Always pass --limit; the preflight script checks this overlay too.
+all:
+  children:
+    pi4:
+      hosts:
+        erenford: {ansible_host: 10.4.0.14}
+        karstark: {ansible_host: 10.4.0.20}
+        lipps: {ansible_host: 10.4.0.21}
+    k3s_agents:
+      hosts:
+        erenford:
+        karstark:
+        lipps:

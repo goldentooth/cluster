@@ -1,0 +1,83 @@
+# Tested teardown of ONE node (roles/k3s/files/gt-k3s-teardown.sh).
+#   ansible-playbook teardown.yml -e target=harlton                     # read-only `check` only
+#   ansible-playbook teardown.yml -e target=harlton -e teardown_mode=kill -e teardown_confirm=harlton
+#   ... -e teardown_mode=uninstall -e teardown_confirm=X -e '{"teardown_flags": ["--i-removed-the-member", "--remove-binary"]}'
+#   ... -e teardown_mode=cilium-cleanup -e teardown_confirm=X          # Pi 5 leftovers of the old cluster
+# Before `uninstall` of a server the attendant deletes the node from the cluster (the script prints the
+# exact kubectl checks when it refuses). The script is run from the control host (no file is left on the node).
+- name: Validate the target
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Exactly one known host, in k3s or pi5
+      ansible.builtin.assert:
+        that:
+          - target is defined
+          - target is string
+          - target is match('^[A-Za-z0-9][A-Za-z0-9_-]*$')
+          - target in hostvars
+          - target in groups['k3s'] | default([]) + groups['pi5'] | default([])
+          - (groups['all'] | select('equalto', target) | list | length) == 1
+        fail_msg: "-e target=<one host in group k3s or pi5> is required (no patterns, no lists)"
+        quiet: true
+    - name: Mode and confirmation
+      ansible.builtin.assert:
+        that:
+          - teardown_mode | default('check') in ['check', 'kill', 'uninstall', 'cilium-cleanup']
+          - teardown_mode | default('check') == 'check' or (teardown_confirm | default('')) == target
+          - (teardown_flags | default([])) is sequence
+          - (teardown_flags | default([])) is not string
+          - (teardown_flags | default([])) | difference(['--i-removed-the-member', '--remove-binary', '--allow-cluster-init-host', '--wipe-kubelet', '--wipe-local-storage']) | length == 0
+        fail_msg: "teardown_mode needs -e teardown_confirm=<target>; flags only --i-removed-the-member --remove-binary --allow-cluster-init-host --wipe-kubelet --wipe-local-storage"
+        quiet: true
+
+- name: Teardown
+  hosts: "{{ target }}"
+  become: true
+  gather_facts: false
+  vars:
+    teardown_script: "{{ playbook_dir }}/roles/k3s/files/gt-k3s-teardown.sh"
+    teardown_env:
+      K3S_DATA_DIR: "{{ k3s_data_dir | default('/var/lib/rancher/k3s') }}"
+  tasks:
+    - name: Check (read-only)
+      ansible.builtin.script: "{{ teardown_script }} check"
+      args: {executable: /bin/sh}
+      environment: "{{ teardown_env }}"
+      register: gt_check
+      changed_when: false
+      failed_when: gt_check.rc not in [0, 1]
+      check_mode: false
+
+    - name: What is present
+      ansible.builtin.debug:
+        msg: "{{ gt_check.stdout_lines }}"
+
+    - name: Requested mode
+      ansible.builtin.script: >-
+        {{ teardown_script }} {{ teardown_mode }} --yes-node {{ teardown_confirm }}
+        {{ teardown_flags | default([]) | join(' ') }}
+      args: {executable: /bin/sh}
+      environment: "{{ teardown_env }}"
+      register: gt_run
+      when: teardown_mode | default('check') != 'check'
+
+    - name: Result
+      ansible.builtin.debug:
+        msg: "{{ gt_run.stdout_lines | default([]) }}"
+      when: gt_run is not skipped
+
+    - name: Check afterwards
+      ansible.builtin.script: "{{ teardown_script }} check"
+      args: {executable: /bin/sh}
+      environment: "{{ teardown_env }}"
+      register: gt_after
+      changed_when: false
+      failed_when: false
+      when: teardown_mode | default('check') != 'check'
+
+    - name: Left over
+      ansible.builtin.debug:
+        msg: "{{ gt_after.stdout_lines | default([]) }}"
+      when: gt_after is not skipped

@@ -633,3 +633,14 @@ def test_unreadable_mount_table_refuses_before_anything(node):
     r = node.run("uninstall", "--yes-node", "node1", "--i-removed-the-member")
     assert r.returncode == 2 and "mount" in r.stderr
     assert node.calls() == [] and (node.root / "var/lib/rancher/k3s/server/db/etcd/member").exists()
+
+
+@pytest.mark.parametrize("unit", ["kubelet", "containerd"])
+@pytest.mark.parametrize("mode", ["kill", "uninstall"])
+def test_kill_and_uninstall_refuse_while_the_old_clusters_units_run(node, unit, mode):
+    server(node)
+    node.mounts("tmpfs /var/lib/kubelet/pods/p/volumes/x tmpfs rw 0 0")
+    node.st(f"active_{unit}", "active\n")
+    r = node.run(mode, "--yes-node", "node1", "--i-removed-the-member")
+    assert r.returncode == 2 and unit in r.stderr
+    assert not any(c.startswith(("umount", "systemctl stop", "kill", "iptables-restore")) for c in node.calls())

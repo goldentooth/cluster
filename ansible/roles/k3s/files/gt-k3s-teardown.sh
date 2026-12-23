@@ -5,6 +5,7 @@
 # Usage: gt-k3s-teardown.sh MODE [--yes-node HOST] [flags]
 #   check            read-only; lists what is still present (k3s and old-Cilium leftovers); exit 1 if any
 #   kill             stop the unit, kill shims and pods, unmount, delete CNI links and rules
+#                    (kill and uninstall refuse while kubelet.service or containerd.service is active: the old cluster)
 #   uninstall        kill + remove data dir, config, token, node password, unit files
 #   cilium-cleanup   remove old Cilium leftovers (Pi 5s that ran the old cluster)
 # Flags: --yes-node HOST (required except for check; must equal `hostname -s`),
@@ -332,6 +333,14 @@ if [ "$MODE" = uninstall ] && [ "$WIPE_STORAGE" != 1 ] && [ -d "$DATA/storage" ]
   say "gt-k3s-teardown: $K3S_DATA_DIR/storage holds local-path volumes (names only):" >&2
   ls -A "$DATA/storage" >&2
   die "refusing to delete them; copy or drain them first, then pass --wipe-local-storage"
+fi
+
+# k3s runs its own kubelet and containerd, never these units: active ones belong to the old cluster (a Pi 5
+# before 4.4), whose pod mounts and KUBE- rules kill would tear out from under it
+if [ "$MODE" != cilium-cleanup ]; then
+  for _s in kubelet containerd; do
+    unit_busy "$_s" && die "$_s.service is active (the old cluster's); this node is not a k3s node to tear down"
+  done
 fi
 
 case $MODE in

@@ -9,9 +9,9 @@ shell, and `--node` must match `^[a-z][a-z0-9]{1,23}$` before anything runs. The
         [--old-kubeconfig PATH [--old-context C] --old-nodes N] [--json]
     python3 gt_k3s_postflight.py --node erenford --step 4.3 --role agent [--old-kubeconfig PATH --old-nodes N] [--json]
 
-Other flags: `--override-date-window REASON`, `--weirwood-purge-verified DATE`, `--seaweedfs-down a,b`, `--rejoin`, `--expect-servers N`,
+Other flags: `--weirwood-purge-verified DATE` (2026-12-30 <= DATE <= today), `--seaweedfs-down a,b`, `--rejoin`, `--expect-servers N`,
 `--ssh-target ALIAS`, `--repo DIR` (default: this repo), `--changes-py PATH` (or env `GT_CHANGES_PY`; default
-`~/Projects/ndouglas/small-council/infra/changes/changes.py`), `--today YYYY-MM-DD` (tests).
+`~/Projects/ndouglas/small-council/infra/changes/changes.py`), `--today YYYY-MM-DD` (tests only: refused unless env `GT_K3S_TEST_TODAY=1`). `--ssh-target` is accepted only if it equals the node name or the node's inventory `ansible_host` IP. There is no date-window override: Dec 27-29 2026 is refused in both scripts.
 
 ## Exit status
 
@@ -34,31 +34,31 @@ and netbooted, or for the Pi 5s kubelet is stopped; the node is reachable). Per-
 |---|---|---|
 | gate.node | Node valid for the step. fenn, gardener: "waits for step 5". inchfield: refused in every step before 2027-03-01 with a Weirwood message (its disk holds the live study database), after that "waits for step 5". Pi 5s refused for 4.3. Anything else not in the step's list refused. Why: the plan and the Weirwood hold. | Do not proceed; nothing was contacted. |
 | gate.phase | 4.5 only `--phase before-drain` (it uses the reboot path, no card swap). | Fix the call. |
-| gate.date | Not Dec 27-29 2026 (Weirwood analysis run), unless `--override-date-window REASON` (printed). | Leave the cluster alone. |
-| gate.weirwood_purge | 4.4/4.5 refused before 2027-03-01 unless `--weirwood-purge-verified DATE` (not in the future): 4.4 takes SeaweedFS, Weirwood's only backups, down. | Do not touch any Pi 5. |
+| gate.date | Not Dec 27-29 2026 (Weirwood analysis run). No override exists (the postflight too). | Leave the cluster alone. |
+| gate.weirwood_purge | 4.4/4.5 refused before 2027-03-01 unless `--weirwood-purge-verified DATE` with 2026-12-30 <= DATE <= today (a purge cannot be verified before the analysis run ends). Postflight has the same gate, so no ssh to a Pi 5 happens without it: 4.4 takes SeaweedFS, Weirwood's only backups, down. | Do not touch any Pi 5. |
 | gate.seaweedfs_two_down | 4.4/4.5: refused if another SeaweedFS storage node (manderly, norcross, oakheart, payne) is given in `--seaweedfs-down`. State is input because the gate must work without a cluster. | Bring the other node back first. |
 | changes.one_open | `changes.py list --recent 1`; no goldentooth* change `open` or `overdue` (`grace` and other systems are ignored). With `--change-id`: exactly that one is open and names the node. Format is the real `describe()` line; a test pins it to the real changes.py. | Another change is in progress or yours is not recorded. |
 | repo.pin | `k3s_version` read from `ansible/roles/k3s/defaults/main.yml`. | Fix `--repo`. |
-| inventory.groups | before-drain: node must not already be in `pi4` (4.3: `site.yml` runs `hosts: pi5:pi4` Ubuntu roles, wrong on a Talos node) or in any `k3s_*` group. before-join: node in `pi4` (Pi 4) and in the expected `k3s_agents`/`k3s_servers` (4.3: agents; 4.4: norcross, oakheart, payne servers, manderly agent), not the other one. | Fix `ansible/inventory.yml` in a PR first. |
+| inventory.groups | before-drain: node must not already be in `pi4` (4.3: `site.yml` runs `hosts: pi5:pi4` Ubuntu roles, wrong on a Talos node) or in any `k3s_*` group. 4.5: the Pi 5 must already be in its role's k3s group (4.4 put it there). 4.4 before-join needs the node in the inventory before the Pi 5 is touched (the inventory PR comes first); 4.4 before-drain needs it not yet in k3s_*. before-join (4.3): node in `pi4` (Pi 4) and in the expected `k3s_agents`/`k3s_servers` (4.3: agents; 4.4: norcross, oakheart, payne servers, manderly agent), not the other one. | Fix `ansible/inventory.yml` in a PR first. |
 | inventory.ip | before-join, Pi 4: inventory `ansible_host` equals the reservation derived from `goldentooth_pi4_macs` order plus the comment "dalt .13 ... lipps .21" (best effort; SKIP if the table does not fit the comment). | Wrong IP or changed reservation. |
 | new.context | `kubectl config current-context` is exactly `goldentooth-k3s`; every new-cluster call also passes `--context goldentooth-k3s`. Fatal. | Switch context. |
 | new.api_vip | `https://10.4.0.6:6443/readyz` is `ok`. | Fix kube-vip first. |
 | new.nodes_ready | All existing nodes Ready. | Heal first. |
 | new.control_planes | 3 nodes with the control-plane and etcd labels (the "3 etcd members" proxy: k3s serves no etcd HTTP API; see plan 4.2). `--expect-servers` changes N. | etcd must be 3. |
 | new.version | Every node's kubelet version equals the role's pin. | Align pin or node. |
-| new.kubevip_leases | `plndr-cp-lock`, `plndr-svcs-lock` exist and are held by a control-plane node. | VIP has no leader. |
+| new.kubevip_leases | `plndr-cp-lock`, `plndr-svcs-lock` exist, are held by a control-plane node, and `renewTime` is within 2 x `leaseDurationSeconds` of now (stale holder = FAIL). | VIP has no leader. |
 | new.node_absent | 4.3/4.4: no node object for this node (or `--rejoin`). 4.5: present and Ready (4.5 follows 4.4). | Stale object would hijack the join. |
 | new.seaweed_others | 4.5: the other storage nodes in the new cluster are Ready and schedulable. | Never reboot two. |
 | node.reach | ssh answers. | Not netbooted yet, wrong IP, host key changed (see below). |
-| node.hostname | `hostname` equals the node name. | Card named it wrong. |
+| node.hostname | `hostname` equals the node name. A fatal gate: on a mismatch every later check is SKIPped (wrong machine). Also in the postflight. | Not the machine you think. |
 | node.os | `/etc/os-release` Ubuntu, VERSION_ID 26.04 (4.3), 25.10 (4.4/4.5 Pi 5s; `--expect-os` overrides). | Wrong image. |
 | node.watchdog | `systemctl show -p RuntimeWatchdogUSec` non-zero. | Run the watchdog role. |
 | node.clock | `timedatectl show -p NTPSynchronized` = yes. | TLS/etcd need time. |
 | node.disk | `/` free >= 5 GB. | Free space. |
-| node.pkg_locks | No apt/apt-get/dpkg process. A running `unattended-upgrade` is reported with its age and passes with the note that the k3s role stops it. The always-running `unattended-upgrade-shutdown` helper is not a run (it is on every Ubuntu box, harlton included). | Wait for apt. |
+| node.pkg_locks | No apt/apt-get/dpkg process. A running `unattended-upgrade` is reported with its age and passes with the note that the k3s role stops it. Matches the k3s role's stop pattern `^/usr/bin/python3 /usr/bin/unattended-upgrade( |$)` (so `--download-only` and `-v` runs are seen) and `apt.systemd.daily` anywhere in the args. The always-running `unattended-upgrade-shutdown` helper is not a run (it is on every Ubuntu box, harlton included). | Wait for apt. |
 | node.ip | before-join: `ip -4 -o addr show dev eth0` has the inventory address. | Reservation mismatch. |
 | node.mac | Pi 4: eth0 MAC is in `goldentooth_pi4_macs` and maps to this node's name. | Wrong card or stale table. |
-| node.kubelet_inactive | before-join: `systemctl is-active kubelet` is not active. | Stop and disable it first. |
+| node.kubelet_inactive | before-join: `systemctl is-active kubelet`; a missing unit prints `inactive` with rc 4, so rc 0/3/4 are accepted and stdout decides (inactive/failed/unknown pass; active/activating/deactivating fail). | Stop and disable it first. |
 | node.no_k3s_yet | before-join: `/usr/local/bin/k3s` absent or at the pin. | Remove the other k3s. |
 | old.identity | The old kubeconfig really is the old cluster (allyrion, bettley, cargyll present): guards against passing the new kubeconfig. | Wrong kubeconfig. |
 | old.node_state | before-drain: node Ready and schedulable. before-join: cordoned, or already deleted. | Drain first. |
@@ -76,7 +76,7 @@ and netbooted, or for the Pi 5s kubelet is stopped; the node is reachable). Per-
 
 gate.node, gate.date and new.context as above. Then: **node.ready** (polled up to `--timeout` 300 s every `--interval` 5 s), **node.role_label** (agent has no
 control-plane/etcd label; server has both), **node.version** equals the pin, **node.containerd** printed, **node.internal_ip** equals inventory, **node.pod_cidr** assigned (Flannel),
-**node.pods_running** (pods already on the node, from `kubectl get pods -A --field-selector spec.nodeName=`; a fresh agent has none, since ServiceLB is off and kube-vip is servers only),
+**node.hostname** (fatal gate), **node.pods_running** (every pod's containers must be ready, not just phase Running; pods already on the node, from `kubectl get pods -A --field-selector spec.nodeName=`; a fresh agent has none, since ServiceLB is off and kube-vip is servers only),
 **svc.active_enabled** (`k3s-agent` or `k3s` active and enabled, the other not active), **svc.no_unattended_upgrade**, **node.watchdog**, **node.os**, **node.uptime** (uptime and journal boot count),
 **new.nodes_ready**, **new.etcd_members** (`--expect-servers`, default 3 for an agent, 4 for a server mid-swap; rerun with 3 after the Pi 4 server is removed), **new.kubevip_leases**,
 **new.api_vip**, **new.control_plane_readyz** (each control plane's own `https://IP:6443/readyz`), **old.node_count** and **old.node_absent** (SKIP without a kubeconfig).
@@ -88,7 +88,7 @@ Any FAIL: stop; rollback is stopping k3s on the node (plan 4.0).
 - ssh uses the alias in `~/.ssh/config` (or `--ssh-target`). Today the config lists only dalt, harlton and jast; add erenford, karstark, lipps (User nathan, the goldentooth key) before a before-join run. After a netboot reinstall the host key changes (see `group_vars/pi4.yml`); that shows as `node.reach` FAIL.
 - `changes.py list` reads the log on the machine it runs on. Changes are opened on the Mac and copied to lefford: run the preflight where the log is current.
 - A fresh agent has no DaemonSet pods on it; the cross-node test is the real proof of the pod network.
-- Tests: `uv run --with pytest pytest scripts/k3s-step4 -q` (about 90 s: each case spawns shim processes). Shims for `kubectl`, `ssh` and `changes.py` answer from a canned table and log every call; the tests assert every call is a read and that nothing unexpected is asked.
+- Tests: `uv run --with pytest pytest scripts/k3s-step4 -q` (about 2 min: each case spawns shim processes). Shims for `kubectl`, `ssh` and `changes.py` answer from a canned table and log every call; the tests assert every call is a read and that nothing unexpected is asked.
 
 ## Real output (Dec 23 2026, read-only)
 
@@ -101,9 +101,9 @@ Goldentooth preflight: step 4.3, erenford, before-drain, today 2026-12-23
 [PASS  ] gate.phase: step 4.3, phase before-drain
            expected: 4.5 is run before-drain only (the reboot path drains; there is no card swap)
 [PASS  ] gate.date: today 2026-12-23 is outside Dec 27-29 2026
-           expected: today is not Dec 27-29 2026 (Weirwood's analysis run), unless overridden
+           expected: today is not Dec 27-29 2026 (Weirwood's analysis run); there is no override
 [PASS  ] gate.weirwood_purge: not a Pi 5 step, or the purge date has passed or is verified
-           expected: 4.4/4.5 only on or after 2027-03-01, or with --weirwood-purge-verified DATE
+           expected: 4.4/4.5 only on or after 2027-03-01, or with --weirwood-purge-verified DATE (2026-12-30 <= DATE <= today)
 [PASS  ] gate.seaweedfs_two_down: down now (input): none
            expected: no two SeaweedFS storage nodes (manderly, norcross, oakheart, payne) down at once
 [PASS  ] changes.one_open: no goldentooth change open (no --change-id given)
@@ -131,7 +131,7 @@ Goldentooth preflight: step 4.3, erenford, before-drain, today 2026-12-23
            cmd: read ansible/roles/k3s/defaults/main.yml
            cmd: kubectl --context goldentooth-k3s --request-timeout=20s get nodes -o json   [answer reused]
            expected: every node's kubelet version == k3s_version in the role
-[PASS  ] new.kubevip_leases: plndr-cp-lock=jast, plndr-svcs-lock=jast
+[PASS  ] new.kubevip_leases: plndr-cp-lock=jast (renewed 1s ago), plndr-svcs-lock=jast (renewed 1s ago)
            cmd: kubectl --context goldentooth-k3s --request-timeout=20s get nodes -o json   [answer reused]
            cmd: kubectl --context goldentooth-k3s --request-timeout=20s get lease -n kube-system plndr-cp-lock -o json
            cmd: kubectl --context goldentooth-k3s --request-timeout=20s get lease -n kube-system plndr-svcs-lock -o json
@@ -182,7 +182,9 @@ Goldentooth postflight: step 4.2, harlton as server, today 2026-12-23
 [PASS  ] gate.node: harlton belongs to step 4.2
            expected: node is a node of this step
 [PASS  ] gate.date: today 2026-12-23 is outside Dec 27-29 2026
-           expected: today is not Dec 27-29 2026 (Weirwood's analysis run), unless overridden
+           expected: today is not Dec 27-29 2026 (Weirwood's analysis run); there is no override
+[PASS  ] gate.weirwood_purge: not a Pi 5 step, or the purge date has passed or is verified
+           expected: 4.4/4.5 only on or after 2027-03-01, or with --weirwood-purge-verified DATE (2026-12-30 <= DATE <= today)
 [PASS  ] new.context: goldentooth-k3s
            cmd: kubectl config current-context
            expected: active kubectl context is exactly goldentooth-k3s
@@ -204,7 +206,10 @@ Goldentooth postflight: step 4.2, harlton as server, today 2026-12-23
            expected: flannel gave the node a podCIDR (spec.podCIDR)
 [PASS  ] node.pods_running: 1 pods on the node, all Running or Completed (owners: ['Node'])
            cmd: kubectl --context goldentooth-k3s --request-timeout=20s get pods -A --field-selector spec.nodeName=harlton -o json
-           expected: every existing pod on the node is Running (or Completed); a fresh agent may have none (servicelb is off)
+           expected: every existing pod on the node is Running with ready containers (or Completed); a fresh agent may have none (servicelb is off)
+[PASS  ] node.hostname: harlton
+           cmd: ssh -o BatchMode=yes -o ConnectTimeout=8 -- harlton hostname
+           expected: hostname == node name (fatal: a wrong machine ends the run)
 [PASS  ] svc.active_enabled: k3s active and enabled; k3s-agent: inactive
            cmd: ssh -o BatchMode=yes -o ConnectTimeout=8 -- harlton 'systemctl is-active k3s'
            cmd: ssh -o BatchMode=yes -o ConnectTimeout=8 -- harlton 'systemctl is-enabled k3s'
@@ -219,7 +224,7 @@ Goldentooth postflight: step 4.2, harlton as server, today 2026-12-23
 [PASS  ] node.os: 26.04
            cmd: ssh -o BatchMode=yes -o ConnectTimeout=8 -- harlton 'cat /etc/os-release'
            expected: VERSION_ID per step (26.04; Pi 5s 25.10 until 4.5)
-[PASS  ] node.uptime: up 1.6 h; journal boots: 3
+[PASS  ] node.uptime: up 2.3 h; journal boots: 3
            cmd: ssh -o BatchMode=yes -o ConnectTimeout=8 -- harlton 'cat /proc/uptime'
            cmd: ssh -o BatchMode=yes -o ConnectTimeout=8 -- harlton 'journalctl --list-boots --no-pager'
            expected: uptime and boot count printed (a reboot test reads these before and after)
@@ -229,7 +234,7 @@ Goldentooth postflight: step 4.2, harlton as server, today 2026-12-23
 [PASS  ] new.etcd_members: 3 control-plane+etcd nodes: dalt,harlton,jast
            cmd: kubectl --context goldentooth-k3s --request-timeout=20s get nodes -o json   [answer reused]
            expected: number of control-plane+etcd nodes == --expect-servers (agent: 3; server: 4 mid-swap, 3 after the Pi 4 server is removed)
-[PASS  ] new.kubevip_leases: plndr-cp-lock=jast, plndr-svcs-lock=jast
+[PASS  ] new.kubevip_leases: plndr-cp-lock=jast (renewed 1s ago), plndr-svcs-lock=jast (renewed 1s ago)
            cmd: kubectl --context goldentooth-k3s --request-timeout=20s get nodes -o json   [answer reused]
            cmd: kubectl --context goldentooth-k3s --request-timeout=20s get lease -n kube-system plndr-cp-lock -o json
            cmd: kubectl --context goldentooth-k3s --request-timeout=20s get lease -n kube-system plndr-svcs-lock -o json
@@ -254,6 +259,6 @@ Goldentooth postflight: step 4.2, harlton as server, today 2026-12-23
            attendant cmd: kubectl --context goldentooth-k3s run gt-xnode-harlton --rm -i --restart=Never --image=busybox:1.37 --overrides='{"spec":{"nodeName":"harlton"}}' -- nslookup kubernetes.default.svc.cluster.local 10.43.0.10
            expected: a pod on the node reaches coredns (on another node) by Service IP and DNS; this creates a pod, so the attendant runs it inside the change record
 note: old cluster not checked (no --old-kubeconfig): the old.* checks are SKIP, so the exit status cannot be 0
-PASS WITH SKIPS (not a clean pass): 20 passed, 0 failed, 2 skipped, 2 for the attendant (printed, not run)
+PASS WITH SKIPS (not a clean pass): 22 passed, 0 failed, 2 skipped, 2 for the attendant (printed, not run)
 exit 2
 ```

@@ -15,20 +15,22 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shlex
 import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Callable
 
 NEW_CONTEXT = "goldentooth-k3s"
 API_VIP = "10.4.0.6"
 NODE_RE = re.compile(r"^[a-z][a-z0-9]{1,23}$")          # allow-list for every node name, before any use
-PURGE_DATE = date(2027, 3, 1)                            # Weirwood: study data purged by then
+PURGE_DATE = date(2027, 3, 1)
+PURGE_VERIFY_FROM = date(2026, 12, 30)                   # a purge can't have been verified before the analysis run ended                            # Weirwood: study data purged by then
 WINDOW = (date(2026, 12, 27), date(2026, 12, 29))        # Weirwood's analysis run: leave the cluster alone
 SEAWEED_NODES = ("manderly", "norcross", "oakheart", "payne")   # the four SeaweedFS storage nodes (the Pi 5s)
 PI4_TALOS_NOW = ("erenford", "karstark", "lipps")
@@ -87,6 +89,12 @@ def iso_date(s: str) -> date:
         raise argparse.ArgumentTypeError(f"{s!r} is not a YYYY-MM-DD date")
 
 
+def test_today(s: str) -> date:
+    if os.environ.get("GT_K3S_TEST_TODAY") != "1":
+        raise argparse.ArgumentTypeError("--today is for the tests only (needs GT_K3S_TEST_TODAY=1)")
+    return iso_date(s)
+
+
 def node_list(s: str) -> list[str]:
     return [node_name(n) for n in s.split(",") if n]
 
@@ -111,12 +119,11 @@ def add_common_args(ap: argparse.ArgumentParser, steps: list[str]) -> None:
     ap.add_argument("--old-kubeconfig", metavar="PATH", help="read-only access to the old (Talos) cluster; without it every old-cluster check is SKIP")
     ap.add_argument("--old-context")
     ap.add_argument("--old-nodes", type=int, metavar="N", help="expected number of nodes in the old cluster now")
-    ap.add_argument("--override-date-window", metavar="REASON", help="run inside Dec 27-29 2026 anyway (reason is printed)")
     ap.add_argument("--weirwood-purge-verified", type=iso_date, metavar="DATE")
     ap.add_argument("--seaweedfs-down", type=node_list, default=[], metavar="N1,N2", help="SeaweedFS storage nodes currently down")
     ap.add_argument("--ssh-target", type=ssh_target, help="ssh host name or alias (default: the node name)")
     ap.add_argument("--expect-servers", type=int, metavar="N")
-    ap.add_argument("--today", type=iso_date, default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--today", type=test_today, default=None, help=argparse.SUPPRESS)
     ap.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[2], help="the cluster repo (inventory, group_vars, roles/k3s)")
     ap.add_argument("--inventory-extra", action="append", default=[], metavar="FILE",
                     help="an overlay inventory merged over ansible/inventory.yml, like a second `ansible -i` (e.g. ansible/inventory-4.3.yml); repeatable")
@@ -322,6 +329,9 @@ class Ctx:
         self.cmds.append(shlex.join(argv))
         return run(argv, timeout)
 
+    def now(self):
+        return utcnow()
+
     # -- repo files
     def read_repo(self, rel: str) -> str:
         p = self.repo / rel
@@ -335,6 +345,22 @@ class Ctx:
 class Failed:
     def __init__(self, why: str):
         self.why = why
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def validate_ssh_target(ctx: "Ctx") -> str | None:
+    """--ssh-target may only be the node's own name or its inventory ansible_host IP."""
+    t = ctx.a.ssh_target
+    if t is None or t == ctx.node:
+        return None
+    try:
+        ip = (all_hosts(inventory(ctx)).get(ctx.node) or {}).get("ansible_host")
+    except Refused as e:
+        return f"--ssh-target {t!r}: cannot read the inventory to check it ({e})"
+    return None if ip and t == ip else f"--ssh-target {t!r} is neither {ctx.node!r} nor its inventory ansible_host ({ip or 'not in the inventory'})"
 
 
 def kubectl_lines_ready(node: dict) -> bool:
@@ -385,6 +411,8 @@ def purge_gate(step: str, today: date, verified: date | None) -> str | None:
                 "Needs --weirwood-purge-verified DATE once the purge is confirmed")
     if verified > today:
         return f"--weirwood-purge-verified {verified} is in the future"
+    if verified < PURGE_VERIFY_FROM:
+        return f"--weirwood-purge-verified {verified} is before {PURGE_VERIFY_FROM}: the analysis run has not even happened by then"
     return None
 
 
@@ -398,10 +426,9 @@ def seaweed_gate(step: str, node: str, down: list[str]) -> str | None:
     return None
 
 
-def window_gate(today: date, override: str | None) -> tuple[bool, str]:
+def window_gate(today: date) -> tuple[bool, str]:
+    """Dec 27-29 2026 is refused outright: there is no override."""
     inside = WINDOW[0] <= today <= WINDOW[1]
-    if inside and override:
-        return True, f"INSIDE the Dec 27-29 window, overridden: {override}"
     if inside:
         return False, f"{today} is inside Dec 27-29 2026 (Weirwood's analysis run): leave the cluster alone"
     return True, f"today {today} is outside Dec 27-29 2026"
@@ -599,6 +626,17 @@ def c_versions(ctx: Ctx) -> Out:
     return fail(f"pin {want}; off the pin: {bad}") if bad or not got else ok(f"all {len(got)} nodes at {want}")
 
 
+def lease_age(spec: dict, now: datetime) -> float | None:
+    t = spec.get("renewTime")
+    if not t:
+        return None
+    try:
+        dt = datetime.fromisoformat(re.sub(r"(\.\d{6})\d*Z$", r"\1Z", t).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (now - dt).total_seconds()
+
+
 def c_leases(ctx: Ctx) -> Out:
     held, bad = [], []
     cps = {n["metadata"]["name"] for n in new_nodes(ctx) if is_cp(n)}
@@ -608,13 +646,19 @@ def c_leases(ctx: Ctx) -> Out:
         except Refused as e:
             bad.append(f"{name}: {e}")
             continue
-        holder = (l.get("spec") or {}).get("holderIdentity") or ""
-        if not holder:
+        spec = l.get("spec") or {}
+        holder = spec.get("holderIdentity") or ""
+        age = lease_age(spec, ctx.now())
+        if holder and age is None:
+            bad.append(f"{name}: no usable renewTime")
+        elif holder and age > 2 * (spec.get("leaseDurationSeconds") or 15):
+            bad.append(f"{name}: held by {holder} but last renewed {age:.0f}s ago (lease {spec.get('leaseDurationSeconds') or 15}s): stale")
+        elif not holder:
             bad.append(f"{name}: no holder")
         elif holder not in cps:
             bad.append(f"{name}: holder {holder!r} is not a control-plane node")
         else:
-            held.append(f"{name}={holder}")
+            held.append(f"{name}={holder} (renewed {age:.0f}s ago)")
     return fail("; ".join(bad)) if bad else ok(", ".join(held))
 
 
@@ -642,9 +686,11 @@ def package_holders(ps_out: str) -> tuple[list[str], list[str]]:
             continue
         pid, age, args = parts
         argv0 = args.split()
-        if re.fullmatch(r"/usr/bin/python3 /usr/bin/unattended-upgrade", args.strip()):
+        if re.match(r"/usr/bin/python3 /usr/bin/unattended-upgrade( |$)", args.strip()):     # the stop script's pattern: --download-only, -v too
             uu.append(f"pid {pid} (running {age}s)")
-        elif argv0 and Path(argv0[0]).name in ("apt", "apt-get", "aptitude", "dpkg", "apt.systemd.daily") and "unattended-upgrade-shutdown" not in args:
+        elif "unattended-upgrade-shutdown" in args:
+            continue
+        elif "apt.systemd.daily" in args or (argv0 and Path(argv0[0]).name in ("apt", "apt-get", "aptitude", "dpkg")):
             other.append(f"pid {pid}: {args[:80]}")
     return uu, other
 

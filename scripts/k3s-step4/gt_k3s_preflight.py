@@ -50,14 +50,14 @@ def g_phase(c: Ctx) -> Out:
     return ok(f"step {c.a.step}, phase {c.a.phase}")
 
 
-@check("gate.date", "today is not Dec 27-29 2026 (Weirwood's analysis run), unless overridden",
-       "Do not touch the cluster. Wait until Dec 30, or give --override-date-window REASON with Nathan's say-so.", fatal=True)
+@check("gate.date", "today is not Dec 27-29 2026 (Weirwood's analysis run); there is no override",
+       "Do not touch the cluster. Wait until Dec 30.", fatal=True)
 def g_date(c: Ctx) -> Out:
-    good, why = L.window_gate(c.today, c.a.override_date_window)
+    good, why = L.window_gate(c.today)
     return ok(why) if good else fail(why)
 
 
-@check("gate.weirwood_purge", "4.4/4.5 only on or after 2027-03-01, or with --weirwood-purge-verified DATE",
+@check("gate.weirwood_purge", "4.4/4.5 only on or after 2027-03-01, or with --weirwood-purge-verified DATE (2026-12-30 <= DATE <= today)",
        "Stop. Weirwood's snapshots live on SeaweedFS; 4.4 takes it all down. Do not work on any Pi 5 before the purge is verified.", fatal=True)
 def g_purge(c: Ctx) -> Out:
     why = L.purge_gate(c.a.step, c.today, c.a.weirwood_purge_verified)
@@ -113,6 +113,9 @@ def c_inv(c: Ctx) -> Out:
     g = {n: L.group_hosts(inv, n) for n in ("pi4", "pi5", "k3s_servers", "k3s_agents")}
     where = [n for n, h in g.items() if c.node in h]
     want = expect_role(c)
+    if c.a.step == "4.5":              # 4.4 already joined it: the inventory must have it in its role's group
+        grp = "k3s_servers" if want == "server" else "k3s_agents"
+        return ok(f"in {where}, expected role {want}") if c.node in g[grp] else fail(f"{c.node} should be in {grp} after 4.4; in: {where or 'none'}")
     if c.a.phase == "before-drain":
         return fail(f"{c.node} is already in {where} in the inventory but still runs on the old cluster (site.yml would configure it)") if (
             (where and is_pi4(c) and c.a.step == "4.3") or any(w.startswith("k3s") for w in where)) else ok(f"not in k3s_* groups (in: {where or 'none'})")
@@ -209,7 +212,7 @@ def s_reach(c: Ctx) -> Out:
 S = ("node.reach",)
 
 
-@check("node.hostname", "hostname == node name", "Stop. The card named it wrong (MAC not in goldentooth_pi4_macs?).", when=ssh_node, requires=S)
+@check("node.hostname", "hostname == node name (fatal: a wrong machine ends the run)", "Stop. This is not the machine you think it is (card named it wrong? MAC not in goldentooth_pi4_macs?).", when=ssh_node, requires=S, fatal=True)
 def s_host(c: Ctx) -> Out:
     return L.c_hostname(c)
 
@@ -277,9 +280,13 @@ def s_mac(c: Ctx) -> Out:
 @check("node.kubelet_inactive", "`systemctl is-active kubelet` is not active (a Talos or old kubelet would fight k3s)", "Stop. kubelet still running: stop and disable it (4.4 step 3) first.",
        when=lambda c: ssh_node(c) and joining(c), requires=S)
 def s_kubelet(c: Ctx) -> Out:
-    rc, out = c.ssh("kubelet")
-    st = out.strip()
-    return fail("kubelet is active") if st == "active" else (ok(f"kubelet: {st}") if rc in (0, 3) else fail(f"ssh rc {rc}: {st[:100]}"))
+    rc, out = c.ssh("kubelet")           # a missing unit prints `inactive` with rc 4; stdout decides
+    st = (out.strip().splitlines() or [""])[0]
+    if rc not in (0, 3, 4):
+        return fail(f"ssh rc {rc}: {st[:100]}")
+    if st in ("inactive", "failed", "unknown"):
+        return ok(f"kubelet: {st} (rc {rc})")
+    return fail(f"kubelet is {st or 'unreadable'}")
 
 
 @check("node.no_k3s_yet", "no /usr/local/bin/k3s yet (or one at the pinned version)", "Stop. A different k3s is installed: remove it or align the pin.",
@@ -455,6 +462,10 @@ def main(argv=None) -> int:
         print("REFUSED: --change-id must look like chg-YYYYMMDD-HHMM-xxxx", file=sys.stderr)
         return 1
     ctx = Ctx(a)
+    bad = L.validate_ssh_target(ctx)
+    if bad:
+        print(f"REFUSED: {bad}", file=sys.stderr)
+        return 1
     if a.step == "4.3" and a.phase == "before-drain":
         ctx.notes.append(f"{a.node} is a Talos node with no ssh: the node.* checks are not run (and the node is never contacted); they run with --phase before-join")
     if not a.old_kubeconfig:

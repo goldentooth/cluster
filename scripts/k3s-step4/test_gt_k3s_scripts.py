@@ -14,7 +14,7 @@ import os
 import re
 import stat
 import sys
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -130,8 +130,14 @@ def lst(*items):
     return json.dumps({"items": list(items)})
 
 
-def lease(holder):
-    return json.dumps({"spec": {"holderIdentity": holder}})
+NOW = datetime(2026, 12, 23, 16, 0, 0, tzinfo=timezone.utc)
+
+
+def lease(holder, renew="2026-12-23T15:59:55.123456Z", duration=15):
+    spec = {"holderIdentity": holder, "leaseDurationSeconds": duration}
+    if renew:
+        spec["renewTime"] = renew
+    return json.dumps({"spec": spec})
 
 
 OLD_NAMES = ["allyrion", "bettley", "cargyll", "erenford", "karstark", "lipps", "fenn", "gardener", "inchfield", "harlton2"]
@@ -169,6 +175,8 @@ class Env:
         monkeypatch.setenv("FAKE_LOG", str(self.log))
         monkeypatch.setenv("FAKE_CHANGES", str(self.changes_txt))
         monkeypatch.delenv("GT_CHANGES_PY", raising=False)
+        monkeypatch.setenv("GT_K3S_TEST_TODAY", "1")
+        monkeypatch.setattr(L, "utcnow", lambda: NOW)
         self.healthy()
 
     def put(self, key, out="", rc=0):
@@ -325,9 +333,34 @@ def test_inchfield_refused(env, capsys, today, msg):
 
 def test_inchfield_refused_in_every_step_even_with_purge_flag(env, capsys):
     for step in ("4.3", "4.4", "4.5"):
-        rc, o = env.pre(capsys, "--weirwood-purge-verified", "2026-12-20", who="inchfield", step=step)
+        rc, o = env.pre(capsys, "--weirwood-purge-verified", "2026-12-30", who="inchfield", today="2027-01-05", step=step)
         assert rc == 1 and "inchfield" in o.out
     assert env.calls() == []
+
+
+def test_ssh_target_must_be_the_node_or_its_inventory_ip(env, capsys):
+    for bad in ("lipps", "10.4.0.99", "evilhost", "dalt"):
+        rc, o = env.pre(capsys, "--ssh-target", bad)
+        assert rc == 1 and "--ssh-target" in o.err and env.calls() == []
+    env.put("ssh:10.4.0.14:true", "")
+    for k in [k for k in env.db if k.startswith("ssh:erenford:")]:
+        env.db[k.replace("ssh:erenford:", "ssh:10.4.0.14:")] = env.db[k]
+    env.flush()
+    rc, o = env.pre(capsys, "--ssh-target", "10.4.0.14")
+    assert rc == 0, o.out
+    rc, o = env.pre(capsys, "--ssh-target", "erenford")
+    assert rc == 0
+    rc = POST.main(["--node", "harlton", "--step", "4.2", "--role", "server", "--ssh-target", "jast", "--repo", str(env.repo)])
+    assert rc == 1
+
+
+def test_hostname_mismatch_is_a_gate_for_the_rest(env, capsys):
+    env.ssh("hostname", "someone-else\n")
+    rc, o = env.pre(capsys)
+    assert rc == 1 and status_of(o.out, "node.hostname") == "FAIL"
+    for cid in ("node.os", "node.watchdog", "node.kubelet_inactive", "node.no_k3s_yet", "old.flux"):
+        assert status_of(o.out, cid) == "SKIP" and "gate node.hostname failed" in o.out
+    assert not [c for c in env.calls() if c.endswith("cat /etc/os-release")]
 
 
 def test_pi5_refused_for_43(env, capsys):
@@ -359,7 +392,7 @@ def test_44_purge_date_in_the_future_refused(env, capsys):
 
 def test_44_with_purge_verified_gets_past_the_gates(env, capsys):
     env.who = "payne"
-    rc, o = env.pre(capsys, "--weirwood-purge-verified", "2026-12-20", step="4.4", who="payne", phase="before-drain")
+    rc, o = env.pre(capsys, "--weirwood-purge-verified", "2026-12-30", today="2027-01-05", step="4.4", who="payne", phase="before-drain")
     assert status_of(o.out, "gate.weirwood_purge") == "PASS" and status_of(o.out, "gate.node") == "PASS"
     assert "attendant.weirwood_snapshot" in o.out and "weirwood-backup-manual" in o.out
     assert "seaweedfs_health" in o.out and "etcd_snapshot" in o.out
@@ -371,17 +404,17 @@ def test_44_after_purge_date_no_flag_needed(env, capsys):
 
 
 def test_44_two_seaweedfs_nodes_down_refused(env, capsys):
-    rc, o = env.pre(capsys, "--weirwood-purge-verified", "2026-12-20", "--seaweedfs-down", "oakheart", step="4.4", who="payne")
+    rc, o = env.pre(capsys, "--weirwood-purge-verified", "2026-12-30", "--seaweedfs-down", "oakheart", today="2027-01-05", step="4.4", who="payne")
     assert rc == 1 and "two SeaweedFS storage nodes" in o.out and "oakheart" in o.out and env.calls() == []
 
 
 def test_44_seaweedfs_down_other_than_storage_ignored(env, capsys):
-    rc, o = env.pre(capsys, "--weirwood-purge-verified", "2026-12-20", "--seaweedfs-down", "erenford", step="4.4", who="payne", phase="before-drain")
+    rc, o = env.pre(capsys, "--weirwood-purge-verified", "2026-12-30", "--seaweedfs-down", "erenford", today="2027-01-05", step="4.4", who="payne", phase="before-drain")
     assert status_of(o.out, "gate.seaweedfs_two_down") == "PASS"
 
 
 def test_44_node_itself_listed_down_is_not_two(env, capsys):
-    rc, o = env.pre(capsys, "--weirwood-purge-verified", "2026-12-20", "--seaweedfs-down", "payne", step="4.4", who="payne", phase="before-drain")
+    rc, o = env.pre(capsys, "--weirwood-purge-verified", "2026-12-30", "--seaweedfs-down", "payne", today="2027-01-05", step="4.4", who="payne", phase="before-drain")
     assert status_of(o.out, "gate.seaweedfs_two_down") == "PASS"
 
 
@@ -391,15 +424,30 @@ def test_44_old_cluster_sees_a_storage_node_down(env, capsys):
     env.old_nodes[4] = node("oakheart", "1.1.1.1", ready=False)
     env.sync_old()
     env.put("old:get pods -A --field-selector spec.nodeName=payne -o json", lst())
-    rc, o = env.pre(capsys, "--weirwood-purge-verified", "2026-12-20", step="4.4", who="payne", phase="before-drain")
+    rc, o = env.pre(capsys, "--weirwood-purge-verified", "2026-12-30", today="2027-01-05", step="4.4", who="payne", phase="before-drain")
     assert status_of(o.out, "old.seaweed_down") == "FAIL" and rc == 1
 
 
 def test_45_requires_before_drain_and_node_already_in_new_cluster(env, capsys):
-    rc, o = env.pre(capsys, "--weirwood-purge-verified", "2026-12-20", step="4.5", who="payne", phase="before-join")
+    rc, o = env.pre(capsys, "--weirwood-purge-verified", "2026-12-30", today="2027-01-05", step="4.5", who="payne", phase="before-join")
     assert rc == 1 and "not meaningful for step 4.5" in o.out
-    rc, o = env.pre(capsys, "--weirwood-purge-verified", "2026-12-20", step="4.5", who="payne", phase="before-drain")
+    rc, o = env.pre(capsys, "--weirwood-purge-verified", "2026-12-30", today="2027-01-05", step="4.5", who="payne", phase="before-drain")
     assert status_of(o.out, "new.node_absent") == "FAIL" and "4.5 comes after 4.4" in o.out
+
+
+def test_45_before_drain_expects_the_pi5_in_its_k3s_group(env, capsys):
+    env.new_nodes.append(node("payne", "10.4.0.25", True))
+    env.sync_nodes()
+    inv = INVENTORY.replace("        jast:\n", "        jast:\n        payne:\n")
+    (env.repo / "ansible/inventory.yml").write_text(inv)
+    rc, o = env.pre(capsys, "--weirwood-purge-verified", "2026-12-30", today="2027-01-05", step="4.5", who="payne", phase="before-drain")
+    assert status_of(o.out, "inventory.groups") == "PASS", o.out
+    (env.repo / "ansible/inventory.yml").write_text(INVENTORY)
+    rc, o = env.pre(capsys, "--weirwood-purge-verified", "2026-12-30", today="2027-01-05", step="4.5", who="payne", phase="before-drain")
+    assert status_of(o.out, "inventory.groups") == "FAIL" and "k3s_servers after 4.4" in o.out
+    (env.repo / "ansible/inventory.yml").write_text(inv.replace("        jast:\n        payne:\n", "        jast:\n").replace("        erenford:\n    k3s:", "        payne:\n    k3s:"))
+    rc, o = env.pre(capsys, "--weirwood-purge-verified", "2026-12-30", today="2027-01-05", step="4.5", who="payne", phase="before-drain")
+    assert status_of(o.out, "inventory.groups") == "FAIL"        # payne is a server in 4.4: not an agent
 
 
 def test_45_ok_when_node_is_ready_and_other_storage_nodes_fine(env, capsys):
@@ -411,7 +459,7 @@ def test_45_ok_when_node_is_ready_and_other_storage_nodes_fine(env, capsys):
     env.ssh("hostname", "payne\n", host="payne")
     env.ssh("osrel", 'ID=ubuntu\nVERSION_ID="25.10"\n', host="payne")
     env.ssh("ip", "inet 10.4.0.25/24\n", host="payne")
-    rc, o = env.pre(capsys, "--weirwood-purge-verified", "2026-12-20", "--expect-servers", "5", step="4.5", who="payne", phase="before-drain")
+    rc, o = env.pre(capsys, "--weirwood-purge-verified", "2026-12-30", "--expect-servers", "5", today="2027-01-05", step="4.5", who="payne", phase="before-drain")
     assert status_of(o.out, "new.node_absent") == "PASS" and status_of(o.out, "new.seaweed_others") == "PASS"
     assert status_of(o.out, "node.os") == "PASS"
 
@@ -424,9 +472,46 @@ def test_date_window(env, capsys, today, refused):
         assert rc == 1 and env.calls() == []         # no command ran after the gate
 
 
-def test_date_window_override_is_printed(env, capsys):
-    rc, o = env.pre(capsys, "--override-date-window", "Nathan said so", today="2026-12-28")
-    assert status_of(o.out, "gate.date") == "PASS" and "overridden: Nathan said so" in o.out
+@pytest.mark.parametrize("reason", ["Nathan said so", " ", ""])
+def test_date_window_has_no_override(env, capsys, reason):
+    rc, o = env.pre(capsys, "--override-date-window", reason, today="2026-12-28")
+    assert rc == 1 and env.calls() == [] and "gate.date" not in o.out          # the flag no longer exists
+    rc, o = env.pre(capsys, today="2026-12-28")
+    assert status_of(o.out, "gate.date") == "FAIL" and "no override" in o.out
+    with pytest.raises(SystemExit) as e:
+        POST.main(["--node", "harlton", "--step", "4.2", "--role", "server", "--override-date-window", reason, "--repo", str(env.repo)])
+    assert e.value.code == 1
+
+
+def test_today_flag_needs_the_test_env(env, capsys, monkeypatch):
+    monkeypatch.delenv("GT_K3S_TEST_TODAY")
+    rc, o = env.pre(capsys, today="2026-12-30")
+    assert rc == 1 and "for the tests only" in o.err and env.calls() == []
+    with pytest.raises(SystemExit):
+        POST.main(["--node", "harlton", "--step", "4.2", "--role", "server", "--today", "2026-12-30", "--repo", str(env.repo)])
+    monkeypatch.setenv("GT_K3S_TEST_TODAY", "0")
+    rc, o = env.pre(capsys, today="2026-12-30")
+    assert rc == 1
+
+
+@pytest.mark.parametrize("bad", ["2026-12-29", "2026-12-20", "2026-12-01"])
+def test_purge_verified_before_dec_30_is_refused(env, capsys, bad):
+    rc, o = env.pre(capsys, "--weirwood-purge-verified", bad, today="2027-01-05", step="4.4", who="payne", phase="before-drain")
+    assert rc == 1 and status_of(o.out, "gate.weirwood_purge") == "FAIL" and "before 2026-12-30" in o.out and env.calls() == []
+
+
+def test_postflight_44_without_purge_flag_is_refused_before_any_ssh(env, capsys):
+    argv = ["--node", "payne", "--step", "4.4", "--role", "server", "--repo", str(env.repo), "--today", "2027-01-05", "--timeout", "0"]
+    rc = POST.main(argv)
+    out = capsys.readouterr().out
+    assert rc == 1 and status_of(out, "gate.weirwood_purge") == "FAIL" and env.calls() == []
+    rc = POST.main(argv + ["--weirwood-purge-verified", "2026-12-29"])
+    assert rc == 1 and env.calls() == []
+    capsys.readouterr()
+    POST.main(argv + ["--weirwood-purge-verified", "2026-12-30"])
+    assert status_of(capsys.readouterr().out, "gate.weirwood_purge") == "PASS"
+    POST.main(["--node", "payne", "--step", "4.4", "--role", "server", "--repo", str(env.repo), "--today", "2027-03-01", "--timeout", "0"])
+    assert status_of(capsys.readouterr().out, "gate.weirwood_purge") == "PASS"
 
 
 def test_date_window_applies_to_postflight(env, capsys):
@@ -681,6 +766,15 @@ def test_node_side_stop_conditions(env, capsys, name, out, rc, cid):
     stop(env, capsys, cid)
 
 
+@pytest.mark.parametrize("out,rc,passes", [("inactive\n", 4, True), ("inactive\n", 3, True), ("failed\n", 3, True), ("unknown\n", 4, True),
+                                           ("active\n", 0, False), ("activating\n", 3, False), ("deactivating\n", 3, False), ("", 4, False),
+                                           ("inactive\n", 255, False)])
+def test_kubelet_decided_on_stdout_not_rc(env, capsys, out, rc, passes):
+    env.ssh("kubelet", out, rc)
+    r, o = env.pre(capsys)
+    assert (status_of(o.out, "node.kubelet_inactive") == "PASS") is passes
+
+
 def test_k3s_at_the_pin_is_fine(env, capsys):
     env.ssh("k3sbin", f"k3s version {PIN} (abc)\ngo version go1.26\n")
     rc, o = env.pre(capsys)
@@ -691,6 +785,29 @@ def test_unattended_upgrade_is_reported_and_the_role_stops_it(env, capsys):
     env.ssh("ps", PS_QUIET + "  3000 4000 /usr/bin/python3 /usr/bin/unattended-upgrade\n")
     rc, o = env.pre(capsys)
     assert rc == 0 and "unattended-upgrade is running: pid 3000 (running 4000s)" in o.out and "role stops it" in o.out
+
+
+@pytest.mark.parametrize("args,kind", [
+    ("/usr/bin/python3 /usr/bin/unattended-upgrade --download-only", "uu"),
+    ("/usr/bin/python3 /usr/bin/unattended-upgrade -v", "uu"),
+    ("/usr/bin/python3 /usr/bin/unattended-upgrade", "uu"),
+    ("/bin/sh /usr/lib/apt/apt.systemd.daily lock_is_held update", "other"),
+    ("/usr/bin/python3 /usr/lib/apt/apt.systemd.daily x", "other"),
+    ("/usr/bin/python3 /usr/share/unattended-upgrades/unattended-upgrade-shutdown --wait-for-signal", None),
+    ("/usr/bin/python3 /usr/bin/unattended-upgrades-notes", None),
+])
+def test_package_holder_patterns(args, kind):
+    uu, other = L.package_holders(f"  900   77 {args}\n")
+    assert (bool(uu), bool(other)) == (kind == "uu", kind == "other")
+
+
+def test_download_only_run_is_seen_by_both_scripts(env, capsys):
+    env.ssh("ps", "  3000 40 /usr/bin/python3 /usr/bin/unattended-upgrade --download-only\n")
+    rc, o = env.pre(capsys)
+    assert "unattended-upgrade is running: pid 3000" in o.out
+    env.ssh("ps", "  3001 40 /bin/sh /usr/lib/apt/apt.systemd.daily update\n")
+    rc, o = env.pre(capsys)
+    assert status_of(o.out, "node.pkg_locks") == "FAIL"
 
 
 def test_shutdown_helper_is_not_a_lock_holder():
@@ -937,6 +1054,40 @@ def test_postflight_pod_not_running_and_both_units_active(env, capsys):
     env.ssh("active_k3s", "active\n")
     rc, out = p.run(capsys)
     assert status_of(out, "node.pods_running") == "FAIL" and status_of(out, "svc.active_enabled") == "FAIL"
+
+
+def test_postflight_crashlooping_pod_is_not_running(env, capsys):
+    p = PostEnv(env)
+    pod = lambda ready, phase="Running": {"metadata": {"name": "traefik-x", "ownerReferences": [{"kind": "ReplicaSet"}]},
+                                          "status": {"phase": phase, "containerStatuses": [{"name": "c", "ready": ready}]}}
+    env.put("new:get pods -A --field-selector spec.nodeName=erenford -o json", lst(pod(False)))
+    rc, out = p.run(capsys)
+    assert status_of(out, "node.pods_running") == "FAIL" and "containers not ready" in out
+    env.put("new:get pods -A --field-selector spec.nodeName=erenford -o json", lst(pod(True), pod(False, "Succeeded")))
+    rc, out = p.run(capsys)
+    assert status_of(out, "node.pods_running") == "PASS"
+    env.put("new:get pods -A --field-selector spec.nodeName=erenford -o json", lst({"metadata": {"name": "p"}, "status": {"phase": "Running"}}))
+    rc, out = p.run(capsys)
+    assert status_of(out, "node.pods_running") == "FAIL"
+
+
+def test_postflight_hostname_is_a_gate(env, capsys):
+    p = PostEnv(env)
+    env.ssh("hostname", "other\n")
+    rc, out = p.run(capsys)
+    assert status_of(out, "node.hostname") == "FAIL" and status_of(out, "svc.active_enabled") == "SKIP" and rc == 1
+
+
+def test_stale_or_unrenewed_kubevip_lease_stops(env, capsys):
+    env.put("new:get lease -n kube-system plndr-cp-lock -o json", lease("jast", renew="2026-12-23T15:59:20.000000Z"))
+    assert "stale" in stop(env, capsys, "new.kubevip_leases")
+    env.put("new:get lease -n kube-system plndr-cp-lock -o json", lease("jast", renew="2026-12-23T15:59:31.000000Z"))   # 29 s <= 2 x 15
+    rc, o = env.pre(capsys)
+    assert status_of(o.out, "new.kubevip_leases") == "PASS"
+    env.put("new:get lease -n kube-system plndr-cp-lock -o json", lease("jast", renew=None))
+    assert "no usable renewTime" in stop(env, capsys, "new.kubevip_leases")
+    env.put("new:get lease -n kube-system plndr-cp-lock -o json", lease("jast", renew="garbage"))
+    stop(env, capsys, "new.kubevip_leases")
 
 
 def test_postflight_leases_vip_and_cp_readyz(env, capsys):

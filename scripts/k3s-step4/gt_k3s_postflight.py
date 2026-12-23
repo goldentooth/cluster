@@ -38,11 +38,18 @@ def g_node(c: Ctx) -> Out:
     return fail(why) if why else ok(f"{c.node} belongs to step {c.a.step}")
 
 
-@check("gate.date", "today is not Dec 27-29 2026 (Weirwood's analysis run), unless overridden",
-       "Leave the cluster alone until Dec 30, or give --override-date-window REASON.", fatal=True)
+@check("gate.date", "today is not Dec 27-29 2026 (Weirwood's analysis run); there is no override",
+       "Leave the cluster alone until Dec 30.", fatal=True)
 def g_date(c: Ctx) -> Out:
-    good, why = L.window_gate(c.today, c.a.override_date_window)
+    good, why = L.window_gate(c.today)
     return ok(why) if good else fail(why)
+
+
+@check("gate.weirwood_purge", "4.4/4.5 only on or after 2027-03-01, or with --weirwood-purge-verified DATE (2026-12-30 <= DATE <= today)",
+       "Stop: no Pi 5 work, not even a look over ssh, before the purge is verified.", fatal=True)
+def g_purge(c: Ctx) -> Out:
+    why = L.purge_gate(c.a.step, c.today, c.a.weirwood_purge_verified)
+    return fail(why) if why else ok("not a Pi 5 step, or the purge date has passed or is verified")
 
 
 @check("new.context", f"active kubectl context is exactly {L.NEW_CONTEXT}", "Stop. Switch to goldentooth-k3s and rerun.", fatal=True)
@@ -111,13 +118,25 @@ def n_cidr(c: Ctx) -> Out:
     return ok(out.strip()) if rc == 0 and re.fullmatch(r"\d+\.\d+\.\d+\.\d+/\d+", out.strip()) else fail(f"podCIDR {out.strip()[:60]!r}")
 
 
-@check("node.pods_running", "every existing pod on the node is Running (or Completed); a fresh agent may have none (servicelb is off)",
+@check("node.pods_running", "every existing pod on the node is Running with ready containers (or Completed); a fresh agent may have none (servicelb is off)",
        "Stop. A pod on the node is not Running.", requires=N)
 def n_pods(c: Ctx) -> Out:
     items = c.kube_json("new", "get", "pods", "-A", "--field-selector", f"spec.nodeName={c.node}")["items"]
-    bad = [f"{p['metadata']['name']}={p['status'].get('phase')}" for p in items if p["status"].get("phase") not in ("Running", "Succeeded")]
+    def good(p):
+        st = p["status"]
+        if st.get("phase") == "Succeeded":
+            return True
+        cs = st.get("containerStatuses") or []
+        return st.get("phase") == "Running" and bool(cs) and all(x.get("ready") for x in cs)
+
+    bad = [f"{p['metadata']['name']}={p['status'].get('phase')}{'' if good(p) else ' (containers not ready)'}" for p in items if not good(p)]
     kinds = sorted({(p["metadata"].get("ownerReferences") or [{"kind": "static"}])[0]["kind"] for p in items})
     return fail(f"not Running: {bad}") if bad else ok(f"{len(items)} pods on the node, all Running or Completed (owners: {kinds or 'none'})")
+
+
+@check("node.hostname", "hostname == node name (fatal: a wrong machine ends the run)", "Stop. This is not the machine you think it is.", fatal=True)
+def s_host(c: Ctx) -> Out:
+    return L.c_hostname(c)
 
 
 @check("svc.active_enabled", "the k3s unit (k3s-agent / k3s) is active and enabled, the other one is not active", "Stop. Start or enable the unit, or remove the wrong one.")
@@ -241,6 +260,10 @@ def build_parser():
 def main(argv=None) -> int:
     a = build_parser().parse_args(argv)
     ctx = Ctx(a)
+    bad = L.validate_ssh_target(ctx)
+    if bad:
+        print(f"REFUSED: {bad}", file=sys.stderr)
+        return 1
     if not a.old_kubeconfig:
         ctx.notes.append("old cluster not checked (no --old-kubeconfig): the old.* checks are SKIP, so the exit status cannot be 0")
     return L.finish(R, ctx, f"Goldentooth postflight: step {a.step}, {a.node} as {a.role}, today {ctx.today}",

@@ -1,9 +1,3 @@
-# Only reached after sshd -t has passed (tasks/sshd.yml); reload, never restart: open sessions stay.
-- name: Ssh_ca reload sshd
-  ansible.builtin.systemd:
-    name: "{{ ssh_ca_ssh_service }}"
-    state: reloaded
-
 - name: Ssh_ca daemon-reload
   ansible.builtin.systemd:
     daemon_reload: true

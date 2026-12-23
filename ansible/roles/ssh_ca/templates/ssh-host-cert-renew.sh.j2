@@ -39,9 +39,13 @@ if due "{{ ssh_ca_host_cert_renew_when }}"; then
         exit 1
     fi
     ssh-keygen -L -f "$CERT" | grep -E 'Valid:'
-    if ! sshd -t; then
+    # sshd -t exits 0 even when HostCertificate does not match the host key (it only logs
+    # "No matching private key for certificate"), so a failure is a non-zero exit OR the word on stderr.
+    rc=0
+    out=$(sshd -t 2>&1) || rc=$?
+    if [ "$rc" -ne 0 ] || printf '%s' "$out" | grep -qi certificate; then
         cp -p "$CERT.prev" "$CERT"
-        echo "sshd -t refused the renewed certificate; the previous one is back" >&2
+        echo "sshd -t refused the renewed certificate ($out); the previous one is back" >&2
         notify "The renewed host certificate failed sshd -t; the previous certificate was put back."
         exit 1
     fi

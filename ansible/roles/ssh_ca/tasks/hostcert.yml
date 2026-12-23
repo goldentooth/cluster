@@ -281,7 +281,7 @@
         owner: "{{ ssh_ca_owner }}"
         group: "{{ ssh_ca_group }}"
         mode: "0600"
-      when: ssh_ca_cert_install is changed
+      when: ssh_ca_cert_install is changed  # noqa: no-handler
 
     - name: Remember that sshd must re-read it
       ansible.builtin.set_fact:

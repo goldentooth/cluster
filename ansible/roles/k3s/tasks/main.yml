@@ -15,11 +15,30 @@
   ansible.builtin.assert:
     that:
       - not k3s_cluster_init or k3s_role == 'server'
-      - (groups['k3s_servers'] | map('extract', hostvars, 'k3s_cluster_init') | select | list | length) <= 1
+      # other hosts' hostvars lack role defaults (serial: 1), so an unset k3s_cluster_init counts as false
+      - (groups['k3s_servers'] | map('extract', hostvars) | selectattr('k3s_cluster_init', 'defined') | selectattr('k3s_cluster_init') | list | length) <= 1
     quiet: true
 
+# A freshly netbooted Pi 4 runs unattended-upgrades on first boot: ~180 packages one dpkg run at a time,
+# about two hours on SD (seen Dec 23 on harlton and jast), holding the dpkg lock throughout. Stop it; it
+# exits cleanly between packages and the next daily run picks up the rest.
+- name: Stop a running unattended-upgrade
+  ansible.builtin.shell: |
+    u='^/usr/bin/python3 /usr/bin/unattended-upgrade$'
+    pgrep -f "$u" >/dev/null || exit 0
+    pkill -TERM -f "$u"
+    for i in $(seq 120); do pgrep -f "$u" >/dev/null || { echo stopped; exit 0; }; sleep 5; done
+    exit 1
+  register: k3s_uu
+  changed_when: "'stopped' in k3s_uu.stdout"
+
+# Short lock holds (the daily apt jobs) still happen; retry through them.
 - name: Packages
   ansible.builtin.apt: {name: [curl, iptables, nfs-common], state: present, update_cache: true, cache_valid_time: 3600}
+  register: k3s_packages
+  until: k3s_packages is succeeded
+  retries: 30
+  delay: 10
 
 - name: k3s binary (pinned, checksummed)
   ansible.builtin.get_url:
@@ -51,9 +70,19 @@
     - ansible.builtin.file: {path: "{{ k3s_data_dir }}/agent/pod-manifests", state: directory, mode: "0755"}
     - ansible.builtin.template: {src: kube-vip.yaml.j2, dest: "{{ k3s_data_dir }}/agent/pod-manifests/kube-vip.yaml", mode: "0600"}
 
+- name: Traefik's LoadBalancer address (HelmChartConfig; servers)
+  when: k3s_role == 'server'
+  block:
+    - ansible.builtin.file: {path: "{{ k3s_data_dir }}/server/manifests", state: directory, mode: "0700"}
+    - ansible.builtin.template: {src: traefik-config.yaml.j2, dest: "{{ k3s_data_dir }}/server/manifests/traefik-config.yaml", mode: "0600"}
+
 - name: Unit
   ansible.builtin.template: {src: k3s.service.j2, dest: "/etc/systemd/system/{{ k3s_unit }}.service", mode: "0644"}
   notify: restart k3s
+
+# A fresh node's first start comes from the handler (restart of a stopped unit starts it), not a start then a restart
+- name: Pending restarts
+  ansible.builtin.meta: flush_handlers
 
 - name: Running
   ansible.builtin.systemd: {name: "{{ k3s_unit }}", enabled: true, state: started, daemon_reload: true}

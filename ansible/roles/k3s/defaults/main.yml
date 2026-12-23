@@ -12,6 +12,8 @@ k3s_sha256:
 k3s_api_vip: 10.4.0.6
 k3s_api_name: k3s.goldentooth.net
 k3s_vip_interface: eth0
+# Traefik's LoadBalancer Service address (templates/traefik-config.yaml.j2); the first of the pool
+k3s_traefik_lb_ip: 10.4.0.64
 k3s_kube_vip_image: ghcr.io/kube-vip/kube-vip:v1.3.2@sha256:50b25c001fe19628a932b42ec6f8ec31bb65a5e1811a723a57ceddbc5cd5aade
 
 # Default data dir; Pi 5s override it to their NVMe (host_vars), so etcd never writes to SD there

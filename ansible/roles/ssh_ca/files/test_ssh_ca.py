@@ -14,6 +14,7 @@ import os
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import time
 from datetime import datetime, timedelta, timezone
@@ -114,6 +115,20 @@ def iso(days_ago, z=False):
 HOSTS = ["dalt", "harlton", "jast", "manderly"]
 
 
+def wire_blob(keytype, seed, extra=b""):
+    """A base64 public key blob with the right wire format (type string first), for key lines in tests."""
+    import base64
+    import struct
+    def string(b):  # noqa: E306
+        return struct.pack(">I", len(b)) + b
+    return base64.b64encode(string(keytype.encode()) + string((seed.encode() * 32)[:32]) + extra).decode()
+
+
+def key_line(keytype, seed, comment="c", options=""):
+    extra = struct.pack(">I", 4) + b"ssh:" if keytype.startswith("sk-") else b""
+    return f"{options + ' ' if options else ''}{keytype} {wire_blob(keytype, seed, extra)} {comment}".strip()
+
+
 def ledger(hosts, age=1, drill=1, drill_hosts=None, **extra):
     d = {"nodes": {h: {"cert_login_ok": iso(age), "serial": 1, "principal": "agent-rook"} for h in hosts},
          "ca_down_drill_hosts": list(HOSTS if drill_hosts is None else drill_hosts)}
@@ -179,7 +194,7 @@ def test_proof_failed_attempt_is_not_a_proof():
     assert len(p) == 1 and "jast" in p[0] and "did not prove" in p[0] and "ssh failed" in p[0]
 
 
-@pytest.mark.parametrize("serial", [None, "7", True, [7], {}])
+@pytest.mark.parametrize("serial", [None, "7", True, [7], {}, 7.0, 7.5, float("nan"), float("inf")])
 def test_proof_serial_must_be_a_number(serial):
     d = json.loads(ledger(HOSTS))
     if serial is None:
@@ -229,14 +244,72 @@ def test_ledger_file_problems():
 
 
 def test_keys_present_in():
-    a = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-    b = "verify-required sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+    a = key_line("ssh-ed25519", "a")
+    b = key_line("sk-ssh-ed25519@openssh.com", "b", options="verify-required")
     text = f"# {a}\n\nsomething else\n{b} comment\n"
     assert F.ssh_ca_keys_present_in([a, b], text) == [b], "a commented-out line is not a key"
     assert F.ssh_ca_keys_present_in([a, b], f"{a} x\n{b}\n") == [a, b]
+    assert F.ssh_ca_keys_present_in([a], f"{a.split()[0]} {a.split()[1]}\n") == [a], "no comment is fine"
+    assert F.ssh_ca_keys_present_in([a], key_line("ssh-ed25519", "a", comment="another comment")) == [a]
     assert F.ssh_ca_keys_present_in([], text) == [] and F.ssh_ca_keys_present_in([a], "") == []
     assert F.ssh_ca_keys_present_in(["not a key"], text) == []
     assert F.ssh_ca_keys_present_in([a], a[:-5] + "\n") == [], "a prefix of the blob is not the blob"
+    # the supplied key may carry verify-required, the node's line may or may not
+    assert F.ssh_ca_keys_present_in([b], key_line("sk-ssh-ed25519@openssh.com", "b")) == [b]
+
+
+def test_keys_present_in_refuses_what_is_not_the_key_usable_from_anywhere():
+    a = key_line("ssh-ed25519", "a")
+    blob = a.split()[1]
+    other = key_line("ssh-ed25519", "z")
+    present = lambda line: F.ssh_ca_keys_present_in([a], line + "\n")   # noqa: E731
+    assert present(a) == [a]
+    # the blob only appears in somebody else's comment or in an option value
+    assert present(f"{other.rsplit(' ', 1)[0]} {blob}") == []
+    assert present(f'command="echo {blob}" {other}') == []
+    assert F.ssh_ca_keys_present_in([f'from="{blob}" {a.split(" ", 1)[0]} {a.split()[1]}'], other) == []
+    # restricted or special lines are not a break-glass key
+    for opts in ('restrict,command="/bin/false"', 'from="10.0.0.0/8"', "cert-authority", "restrict", "no-touch-required",
+                 'command="/bin/true"', "no-pty", 'principals="x"', 'environment="A=b"', 'permitopen="h:1"',
+                 'from="1.2.3.4",verify-required', "verify-required,cert-authority"):
+        assert present(f"{opts} {a}") == [], opts
+    assert present(f"verify-required {a}") == [a], "verify-required is allowed"
+    # a quoted option holding spaces and commas is one option, not the key
+    assert present(f'command="a b, {a.split()[0]} {blob}" {other}') == []
+    # the declared type must be the type written in the blob, and the supplied key's type must match
+    assert present(f"ssh-rsa {blob}") == []
+    assert F.ssh_ca_keys_present_in([f"ssh-rsa {blob}"], a) == []
+    assert F.ssh_ca_keys_present_in([a], f"ssh-rsa {blob} c") == []
+    assert present(f"ssh-ed25519 {blob[:-4]}") == [] and present(f'"{a}') == []
+
+
+def test_keys_overlap():
+    a, b = key_line("ssh-ed25519", "a", comment="x"), key_line("ssh-ed25519", "b")
+    assert F.ssh_ca_keys_overlap([a, b], [key_line("ssh-ed25519", "a", comment="other", options="restrict")]) == [a]
+    assert F.ssh_ca_keys_overlap([a], [b]) == [] and F.ssh_ca_keys_overlap([], [a]) == []
+
+
+def test_ledger_gate_problems(tmp_path):
+    path = tmp_path / "l.json"
+    path.write_text(ledger(HOSTS))
+    path.chmod(0o600)
+    gate = lambda play=HOSTS, days=7, proof=HOSTS, p=path: F.ssh_ca_ledger_gate_problems(str(p), proof, play, days)  # noqa: E731
+    assert gate() == []
+    assert gate(play=["jast"]) == []                                  # a subset of the proven hosts
+    assert "stranger" in gate(play=["jast", "stranger"])[0]
+    assert "no hosts" in gate(proof=[], play=[])[0]
+    for days in (0, -1, 31, 3650, "x", None, float("nan"), float("inf")):
+        assert "ssh_ca_proof_max_age_days" in gate(days=days)[0], days
+    assert gate(days=30) == []                                        # the ledger is 1 day old: fine at 30 ...
+    assert gate(days=0.5) and "older than" in gate(days=0.5)[0]       # ... not at half a day
+    path.chmod(0o644)
+    assert "must be 0600" in gate()[0]
+    path.chmod(0)
+    assert "cannot read the proof ledger" in gate()[0]
+    assert "no such file" in gate(p=tmp_path / "nope")[0]
+    link = tmp_path / "link"
+    link.symlink_to(path)
+    assert "not a regular file" in gate(p=link)[0]
 
 
 def test_login_problems():
@@ -762,6 +835,13 @@ def recap(r):
     return r.stdout + r.stderr
 
 
+def last(lines, prefix):
+    """Index of the last line starting with prefix (fails the test when there is none)."""
+    hits = [i for i, c in enumerate(lines) if c.startswith(prefix)]
+    assert hits, f"no {prefix!r} in {lines}"
+    return hits[-1]
+
+
 @needs_ansible
 @needs_sshd
 def test_sshd_first_enrollment_has_no_previous_dropin_to_back_up(tmp_path):
@@ -819,9 +899,10 @@ def test_sshd_a_new_host_certificate_alone_reloads_sshd(tmp_path):
     before = n.dropin.read_text()
     r = n.run(changed=True)   # the drop-in is as it should be, but hostcert.yml installed a new certificate
     assert r.returncode == 0, recap(r)
-    calls = n.calls()
-    assert "systemctl reload ssh" in calls and "systemd-run --quiet --unit=ssh-ca-revert" in calls
-    assert "systemctl stop ssh-ca-revert.timer" in calls
+    lines = n.calls().splitlines()
+    arm, reload_ = last(lines, "systemd-run --quiet --unit=ssh-ca-revert"), last(lines, "systemctl reload ssh")
+    stops = [i for i, c in enumerate(lines) if c.startswith("systemctl stop ssh-ca-revert.timer")]
+    assert stops[0] < arm < reload_ < stops[-1], lines   # the first stop clears an old timer; the last ends the guard
     assert n.dropin.read_text() == before
     # and with no change at all there is no reload (the test above would otherwise pass for any run)
     n.log.unlink()
@@ -843,16 +924,18 @@ def test_sshd_a_failing_sshd_t_puts_the_previous_state_back(tmp_path, previous, 
     r = n.run(**over)
     out = recap(r)
     assert r.returncode != 0, out
-    assert "the previous drop-in was put back" in out, out
+    assert "the previous drop-in (and host certificate" in out and "was put back" in out, out
     assert "BEFORE the revert timer was armed" not in out
     if previous is None:
         assert not n.dropin.exists(), "no previous drop-in: the new one is removed"
     else:
         assert n.dropin.read_text() == previous
-    calls = n.calls()
-    assert "systemd-run --quiet --unit=ssh-ca-revert" in calls
-    assert calls.count("systemctl reload ssh") == 1, "only the revert script's reload (the new one never loaded)"
-    assert "systemctl stop ssh-ca-revert.timer" in calls, "the timer is stopped once the role has reverted"
+    lines = n.calls().splitlines()
+    assert sum(c.startswith("systemctl reload ssh") for c in lines) == 1, "only the revert script's reload (the new one never loaded)"
+    # the first stop only clears an old timer, before arming; the revert reloads, and only then is the timer stopped
+    stops = [i for i, c in enumerate(lines) if c.startswith("systemctl stop ssh-ca-revert.timer")]
+    arm, reload_ = last(lines, "systemd-run --quiet --unit=ssh-ca-revert"), last(lines, "systemctl reload ssh")
+    assert len(stops) == 2 and stops[0] < arm < reload_ < stops[1], lines
 
 
 @needs_ansible
@@ -866,6 +949,79 @@ def test_sshd_failure_before_the_timer_is_armed_does_not_claim_one(tmp_path):
     assert "undoes it within" not in out, "the message must not promise a timer that was never armed"
     assert not n.dropin.exists(), "nothing was written"
     assert "systemctl reload ssh" not in n.calls()
+
+
+def other_host_cert(pki, name="newer"):
+    """A second, different certificate for the node's host key (the one a failed run must put back)."""
+    d = pki.tmp / name
+    d.mkdir(exist_ok=True)
+    shutil.copy(pki.tmp / "host_key.pub", d / "host_key.pub")
+    subprocess.run(["ssh-keygen", "-q", "-s", str(pki.tmp / "host_ca"), "-I", name, "-z", "77", "-h",
+                    "-n", f"{pki.fqdn},manderly,127.0.0.1", "-V", "+30d", str(d / "host_key.pub")], check=True)
+    return d / "host_key-cert.pub"
+
+
+def mark_unverified(n, previous_cert):
+    """What hostcert.yml leaves after installing a new certificate over `previous_cert`."""
+    n.backup.mkdir(exist_ok=True)
+    shutil.copy(previous_cert, n.backup / "host-cert.prev")
+    (n.backup / "host-cert.unverified").write_text("marker\n")
+
+
+@needs_ansible
+@needs_sshd
+def test_sshd_a_never_verified_certificate_is_verified_again_and_a_failure_puts_the_old_one_back(tmp_path):
+    """A cert-only change whose verification failed must not turn green on the next run (the cert is no longer due and
+    the drop-in is unchanged): the marker forces the guarded block, and the rescue restores the previous certificate."""
+    n = FakeNode(tmp_path)
+    assert n.run().returncode == 0                     # drop-in in place, nothing pending
+    new_cert = n.pki.host_cert.read_text()
+    old_cert = other_host_cert(n.pki)
+    mark_unverified(n, old_cert)
+    n.log.unlink()
+    # nothing changed in this run, but the marker is there: the guarded block runs, and verification (broken here) fails
+    r = n.run(ssh_ca_unverified_keep=False, ssh_ca_verify_cert_path=str(tmp_path / "nonexistent-cert.pub"),
+              ssh_ca_verify_key_path=str(tmp_path / "nonexistent"), ssh_ca_host_ca_pubkey=n.pki.host_ca_line)
+    out = recap(r)
+    assert r.returncode != 0 and "do not exist on the controller" in out, out
+    lines = n.calls().splitlines()
+    assert any(c.startswith("systemd-run") for c in lines), "the guard was armed again"
+    assert n.pki.host_cert.read_text() == old_cert.read_text() != new_cert, "the previous host certificate is back"
+    assert not (n.backup / "host-cert.unverified").exists()
+    assert "the previous drop-in (and host certificate" in out
+
+
+@needs_ansible
+@needs_sshd
+def test_sshd_a_verified_certificate_clears_the_marker(tmp_path):
+    n = FakeNode(tmp_path)
+    assert n.run().returncode == 0
+    mark_unverified(n, other_host_cert(n.pki))
+    r = n.run()                                        # verification skipped, unverified_keep: the operator keeps it
+    assert r.returncode == 0, recap(r)
+    assert not (n.backup / "host-cert.unverified").exists()
+    n.log.unlink()
+    r = n.run()
+    assert r.returncode == 0 and "changed=0" in r.stdout and n.calls() == "", recap(r)
+
+
+@needs_ansible
+def test_revert_script_puts_an_unverified_host_certificate_back(tmp_path):
+    calls = tmp_path / "calls"
+    fb = fake_bin(tmp_path, sshd=f'echo sshd "$@" >> {calls}\n', systemctl=f'echo systemctl "$@" >> {calls}\n')
+    conf, backup, cert = tmp_path / "10-ssh-ca.conf", tmp_path / "bk", tmp_path / "host-cert.pub"
+    backup.mkdir()
+    out = render(tmp_path, ssh_ca_dropin_path=str(conf), ssh_ca_backup_dir=str(backup), ssh_ca_host_cert_path=str(cert))
+    script = out / "manderly" / "revert.sh"
+    conf.write_text("new\n")
+    cert.write_text("new cert\n")
+    (backup / "host-cert.prev").write_text("old cert\n")
+    # no marker: the certificate is a verified one and stays
+    assert run(["sh", str(script)], path=f"{fb}:{os.environ['PATH']}").returncode == 0
+    assert cert.read_text() == "new cert\n"
+    (backup / "host-cert.unverified").write_text("m\n")
+    assert run(["sh", str(script)], path=f"{fb}:{os.environ['PATH']}").returncode == 0
+    assert cert.read_text() == "old cert\n" and not (backup / "host-cert.unverified").exists()
 
 
 # ---------------------------------------------------------------- tasks/preflight.yml: the CA must be reachable
@@ -1009,7 +1165,7 @@ def test_step_install_refuses_what_is_not_pinned(tmp_path, case):
 FAKE_STEP = r"""#!/bin/sh
 echo "$@" >> "$FAKE_DIR/step.log"
 case "$1 $2" in
-  "ca root") cp "$FAKE_DIR/ca.pem" "$3";;
+  "ca root") cp "${FAKE_ROOT:-$FAKE_DIR/ca.pem}" "$3";;
   "ca token") echo TOKEN123;;
   "ssh certificate") echo "the role must not call step ssh certificate" >&2; exit 99;;
   "ssh needs-renewal") exit "$(cat "$FAKE_DIR/needs_rc")";;
@@ -1082,9 +1238,10 @@ class FakeCA:
         self.srv.server_close()
 
 
-def hostcert_run(tmp, ca, needs_rc, step_ok=True, **over):
+def hostcert_run(tmp, ca, needs_rc, step_ok=True, args=(), env_extra=None, **over):
     env, _ = ansible_setup(tmp)
     env["FAKE_DIR"] = str(tmp)
+    env.update(env_extra or {})
     (tmp / "needs_rc").write_text(f"{needs_rc}\n")
     fb = tmp / "fakebin"
     fb.mkdir(exist_ok=True)
@@ -1093,9 +1250,13 @@ def hostcert_run(tmp, ca, needs_rc, step_ok=True, **over):
     jwk = tmp / "ssh-hosts.json"
     if not jwk.exists():
         jwk.write_text("{}")
+    me = subprocess.run(["id", "-un"], capture_output=True, text=True).stdout.strip()
     v = {**FAKE_VARS, "ssh_ca_url": ca.url, "ssh_ca_hosts_jwk_path": str(jwk), "ssh_ca_step_bin": str(fb / "step"),
-         "ssh_ca_host_key_path": str(tmp / "host_key"), "ssh_ca_host_cert_path": str(tmp / "installed-cert.pub"), **over}
-    return playbook(tmp, "hc.yml", HOSTCERT.format(role=ROLE, step_ok=str(step_ok).lower()), v, env=env, path=f"{fb}:{PATH}")
+         "ssh_ca_host_key_path": str(tmp / "host_key"), "ssh_ca_host_cert_path": str(tmp / "installed-cert.pub"),
+         "ssh_ca_host_ca_pubkey": (tmp / "host_ca.pub").read_text().strip(), "ssh_ca_backup_dir": str(tmp / "backup"),
+         "ssh_ca_owner": me, "ssh_ca_group": subprocess.run(["id", "-gn"], capture_output=True, text=True).stdout.strip(), **over}
+    return playbook(tmp, "hc.yml", HOSTCERT.format(role=ROLE, step_ok=str(step_ok).lower()), v, args=args, env=env,
+                    path=f"{fb}:{PATH}")
 
 
 @pytest.fixture
@@ -1115,8 +1276,9 @@ def cert_info(tmp):
 @needs_sshd
 def test_hostcert_issue_skip_and_failure(tmp_path, fake_ca):
     ca = fake_ca
-    # no certificate yet: issued through the CA's API, installed, step called as designed
-    r = hostcert_run(tmp_path, ca, needs_rc=1)
+    # no certificate yet: issued through the CA's API, installed, step called as designed. -vvv shows every task's
+    # result and arguments unless the task has no_log, so a token in the output means a missing no_log.
+    r = hostcert_run(tmp_path, ca, needs_rc=1, args=["-vvv"])
     assert r.returncode == 0, recap(r)
     assert "needed=True changed=True" in r.stdout
     info = cert_info(tmp_path)
@@ -1131,7 +1293,8 @@ def test_hostcert_issue_skip_and_failure(tmp_path, fake_ca):
     assert "--fingerprint " + "ab" * 32 in log
     # the token is never on a command line: step is never asked to redeem it, and it is in no argv we logged
     assert "--token" not in log and "ssh certificate" not in log and "TOKEN123" not in log
-    assert "TOKEN123" not in r.stdout + r.stderr, "the token is never printed"
+    assert "TOKEN123" not in r.stdout + r.stderr, "the token is never printed (even at -vvv)"
+    assert "no_log" in r.stdout + r.stderr or "output has been hidden" in r.stdout + r.stderr
     # it reached the CA in the request body, with the shape of SSHSignRequest
     (req,) = ca.requests
     assert req["path"] == "/1.0/ssh/sign"
@@ -1181,8 +1344,9 @@ def test_hostcert_is_reissued_when_the_signing_ca_is_not_the_configured_one(tmp_
     subprocess.run(["ssh-keygen", "-q", "-s", str(tmp_path / "rogue_ca"), "-I", "x", "-h", "-n", "manderly.goldentooth.net,10.4.0.22",
                     "-V", "+30d", str(tmp_path / "host_key.pub")], check=True)
     shutil.copy(tmp_path / "host_key-cert.pub", tmp_path / "installed-cert.pub")
-    r = hostcert_run(tmp_path, ca, needs_rc=1)   # no CA configured: nothing to compare with, as before
-    assert "needed=False" in r.stdout
+    # no CA configured while a certificate exists: the role cannot tell which CA signed it, so it refuses
+    r = hostcert_run(tmp_path, ca, needs_rc=1, ssh_ca_host_ca_pubkey="")
+    assert r.returncode != 0 and "ssh_ca_host_ca_pubkey is not set" in recap(r) and len(ca.requests) == 1
     r = hostcert_run(tmp_path, ca, needs_rc=1, ssh_ca_host_ca_pubkey=host_ca_line)
     assert "needed=True changed=True" in r.stdout and len(ca.requests) == 2
     fp = run(["ssh-keygen", "-lf", str(tmp_path / "host_ca.pub")]).stdout.split()[1]
@@ -1193,7 +1357,7 @@ def test_hostcert_is_reissued_when_the_signing_ca_is_not_the_configured_one(tmp_
 @needs_sshd
 def test_hostcert_ca_refusal_is_reported_without_the_token(tmp_path, fake_ca):
     fake_ca.refuse = "ip name \"10.4.0.22\" not allowed"
-    r = hostcert_run(tmp_path, fake_ca, needs_rc=1)
+    r = hostcert_run(tmp_path, fake_ca, needs_rc=1, args=["-vvv"])
     out = recap(r)
     assert r.returncode != 0 and "did not sign (HTTP 403)" in out and "not allowed" in out
     assert "TOKEN123" not in out and not (tmp_path / "installed-cert.pub").exists()
@@ -1221,28 +1385,105 @@ def test_hostcert_never_prompts_for_an_encrypted_jwk(tmp_path, fake_ca):
 
 # ---------------------------------------------------------------- the plain-key removal guard
 
+@needs_ansible
+@needs_sshd
+def test_hostcert_keeps_the_replaced_certificate_and_marks_the_new_one_unverified(tmp_path, fake_ca):
+    ca = fake_ca
+    bk = tmp_path / "backup"
+    assert hostcert_run(tmp_path, ca, needs_rc=1).returncode == 0
+    first = (tmp_path / "installed-cert.pub").read_text()
+    assert (bk / "host-cert.unverified").exists() and not (bk / "host-cert.prev").exists(), "nothing was replaced"
+    (bk / "host-cert.unverified").unlink()      # a login verified it
+    assert hostcert_run(tmp_path, ca, needs_rc=0).returncode == 0
+    second = (tmp_path / "installed-cert.pub").read_text()
+    assert second != first and (bk / "host-cert.prev").read_text() == first and (bk / "host-cert.unverified").exists()
+    # the second was never verified: a third certificate must not push it over the last verified one
+    assert hostcert_run(tmp_path, ca, needs_rc=0).returncode == 0
+    assert (tmp_path / "installed-cert.pub").read_text() not in (first, second)
+    assert (bk / "host-cert.prev").read_text() == first
+
+
+@needs_ansible
+@needs_sshd
+def test_hostcert_trusts_only_the_root_it_fetched(tmp_path, fake_ca):
+    """The uri call is pinned to the root from `step ca root`: a CA presenting any other certificate gets no token."""
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+                    "-keyout", str(tmp_path / "rogue.key"), "-out", str(tmp_path / "rogue.pem"), "-days", "2",
+                    "-subj", "/CN=rogue", "-addext", "subjectAltName=IP:127.0.0.1"], check=True, capture_output=True)
+    r = hostcert_run(tmp_path, fake_ca, needs_rc=1, env_extra={"FAKE_ROOT": str(tmp_path / "rogue.pem")})
+    out = recap(r)
+    assert r.returncode != 0 and "did not sign" in out and "CERTIFICATE_VERIFY_FAILED" in out, out
+    assert not fake_ca.requests, "the TLS handshake failed: the request (and the token) never went out"
+    assert not (tmp_path / "installed-cert.pub").exists()
+
+
+def test_hostcert_signing_task_is_pinned_and_hides_secrets():
+    """Static: what the dynamic tests cannot see. validate_certs stays on, ca_path is the fetched root, the token
+    never goes on a command line, and the token and signing tasks have no_log."""
+    text = (ROLE / "tasks" / "hostcert.yml").read_text()
+    tasks = yaml.safe_load(text)
+    flat = []
+
+    def walk(items):
+        for t in items:
+            flat.append(t)
+            for k in ("block", "rescue", "always"):
+                walk(t.get(k, []))
+    walk(tasks)
+    (uri,) = [t for t in flat if "ansible.builtin.uri" in t]
+    args = uri["ansible.builtin.uri"]
+    assert args.get("validate_certs") is True, "TLS verification must not be switched off"
+    assert str(args["ca_path"]).endswith("/root_ca.crt") and "ssh_ca_ctl_tmp" in str(args["ca_path"])
+    assert args["url"].startswith("{{ ssh_ca_url") and "/1.0/ssh/sign" in args["url"]
+    assert uri.get("no_log") is True and "ott" in args["body"]
+    (token,) = [t for t in flat if t.get("register") == "ssh_ca_token"]
+    assert token.get("no_log") is True
+    for t in flat:
+        assert "--token" not in json.dumps(t), t.get("name")
+    assert "step ssh certificate" not in "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+
+
 GUARD = """
 - hosts: pi5:pi4:k3s
   gather_facts: false
+  serial: 1
   roles: [ssh_ca]
 """
-PLAIN = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPlainKeyPlainKeyPlainKeyPlainKeyPlainKeyPlainKey0 old-plain"
-KEEP = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKeepKeepKeepKeepKeepKeepKeepKeepKeepKeepKeepKeep1 keep-me"
-BREAK = ("verify-required sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIBreakBreakBreakBreakBreakBreakBreak"
-         "BreakBreakAAAABHNzaDo= break-glass")
+PLAIN = key_line("ssh-ed25519", "plain", "old-plain")
+KEEP = key_line("ssh-ed25519", "keep", "keep-me")
+BREAK = key_line("sk-ssh-ed25519@openssh.com", "break", "break-glass", options="verify-required")
 INV_HOSTS = ["manderly", "dalt", "jast"]  # as ansible_setup's inventory: pi5, pi4+k3s, k3s
+CERT_AUTH = "publickey ssh-ed25519-cert-v01@openssh.com AAAAFAKE\n"   # what sshd's ExposeAuthInfo writes
+PLAIN_AUTH = "publickey ssh-ed25519 AAAAFAKE\n"
 
 
-def guard_run(tmp, collections, led, *, limit=None, play_hosts=None, ak_text=None, mode=0o600, **over):
+def guard_run(tmp, collections, led, *, limit=None, play_hosts=None, ak_text=None, mode=0o600, auth=CERT_AUTH,
+              per_host=None, down=(), **over):
+    """per_host: {host: authorized_keys text}, one file per host (ssh_ca_removal_target differs per host).
+    down: hosts reached through ssh to a closed port. auth: the SSH_USER_AUTH file content (None: no such variable)."""
     env, _ = ansible_setup(tmp, collections=collections)
+    if auth is not None:
+        (tmp / "user_auth").write_text(auth)
+        env["SSH_USER_AUTH"] = str(tmp / "user_auth")
+    if down:
+        inv = yaml.safe_load((tmp / "inv.yml").read_text())
+        for g in inv["all"]["children"].values():
+            for h in down:
+                if h in g["hosts"]:
+                    g["hosts"][h].update(ansible_connection="ssh", ansible_host="127.0.0.1", ansible_port=free_port(),
+                                         ansible_ssh_common_args="-o StrictHostKeyChecking=no -o ConnectTimeout=3")
+        (tmp / "inv.yml").write_text(yaml.safe_dump(inv))
     ak = tmp / "authorized_keys"
     ak.write_text(f"{KEEP}\n{PLAIN}\n{BREAK}\n" if ak_text is None else ak_text)
+    for h, text in (per_host or {}).items():
+        (tmp / f"ak_{h}").write_text(text)
     ledger_path = tmp / "ledger.json"
     if led is not None:
         ledger_path.write_text(led if isinstance(led, str) else json.dumps(led))
         ledger_path.chmod(mode)
     v = {"ssh_ca_remove_plain_keys": True, "ssh_ca_plain_keys_to_remove": [PLAIN], "ssh_ca_breakglass_keys": [BREAK],
-         "ssh_ca_proof_ledger": str(ledger_path), "ssh_ca_removal_target": str(ak),
+         "ssh_ca_proof_ledger": str(ledger_path),
+         "ssh_ca_removal_target": f"{tmp}/ak_{{{{ inventory_hostname }}}}" if per_host else str(ak),
          "ssh_ca_remove_confirm_controller_cert": True,
          "ssh_ca_login_user": subprocess.run(["id", "-un"], capture_output=True, text=True).stdout.strip(), **over}
     args = ["--tags", "ssh_ca_remove_plain_keys"] + (["--limit", limit] if limit else [])
@@ -1268,7 +1509,7 @@ def test_removal_allowed_when_everything_is_fresh(tmp_path, collections):
     r, ak = guard_run(tmp_path, collections, fresh())
     assert r.returncode == 0, r.stdout + r.stderr
     assert PLAIN.split()[1] not in ak and KEEP in ak and BREAK in ak, "only the listed key goes"
-    assert "Proof ledger ok" in r.stdout
+    assert "The ledger allows the removal" in r.stdout
     assert "Preflight" not in r.stdout, "the removal tag must not run the enrollment"
 
 
@@ -1360,10 +1601,23 @@ def test_removal_cannot_be_dodged_with_limit(tmp_path, collections):
 
 
 @needs_ansible
-def test_removal_cannot_be_dodged_by_narrowing_the_groups(tmp_path, collections):
-    r, ak = guard_run(tmp_path, collections, fresh(hosts=["manderly"]), ssh_ca_proof_groups=["pi5"])
+def test_removal_cannot_be_dodged_with_extra_vars(tmp_path, collections):
+    """-e beats set_fact, so nothing the gate decides on may live in a variable. These are the names the role used to
+    set (and similar ones): none of them changes the verdict. The ledger only covers manderly."""
+    overrides = {"ssh_ca_proof_hosts": ["manderly"], "ssh_ca_ledger_problems": [], "ssh_ca_proof_ok": True,
+                 "ssh_ca_proof_groups": ["pi5"], "ssh_ca_ledger_file_problems": [], "ssh_ca_unproven_play_hosts": []}
+    r, ak = guard_run(tmp_path, collections, fresh(hosts=["manderly"]), **overrides)
     assert r.returncode != 0 and PLAIN in ak
     assert "dalt: no entry" in r.stdout + r.stderr and "jast: no entry" in r.stdout + r.stderr
+
+
+@needs_ansible
+@pytest.mark.parametrize("days", [3650, 31, 0, -1, "forever"])
+def test_removal_refuses_an_unreasonable_proof_age_limit(tmp_path, collections, days):
+    d = fresh()
+    d["nodes"]["jast"]["cert_login_ok"] = (datetime.now(timezone.utc) - timedelta(days=60)).isoformat()   # stale
+    r, ak = guard_run(tmp_path, collections, d, ssh_ca_proof_max_age_days=days)
+    assert r.returncode != 0 and PLAIN in ak and "ssh_ca_proof_max_age_days" in r.stdout + r.stderr
 
 
 @needs_ansible
@@ -1388,17 +1642,68 @@ def test_removal_needs_a_breakglass_key_in_the_nodes_file(tmp_path, collections)
     # the variable is set, but the key never reached authorized_keys
     r, ak = guard_run(tmp_path, collections, fresh(), ak_text=f"{KEEP}\n{PLAIN}\n")
     assert r.returncode != 0 and PLAIN in ak
-    assert "none of ssh_ca_breakglass_keys is in" in r.stdout + r.stderr
+    assert "A break-glass key is in each node's authorized_keys" in r.stdout + r.stderr
     # only commented out
     r, ak = guard_run(tmp_path, collections, fresh(), ak_text=f"{KEEP}\n{PLAIN}\n# {BREAK}\n")
     assert r.returncode != 0 and PLAIN in ak
     # an unreadable target
     r, ak = guard_run(tmp_path, collections, fresh(), ssh_ca_removal_target=str(tmp_path / "nowhere"))
-    assert r.returncode != 0 and PLAIN in ak and "unreadable" in r.stdout + r.stderr
+    assert r.returncode != 0 and PLAIN in ak and "A break-glass key is in each node" in r.stdout + r.stderr
     # one of two listed break-glass keys present is enough
-    other = BREAK.replace("Break", "Brook")
+    other = key_line("sk-ssh-ed25519@openssh.com", "brook", options="verify-required")
     r, ak = guard_run(tmp_path, collections, fresh(), ssh_ca_breakglass_keys=[other, BREAK])
     assert r.returncode == 0 and PLAIN.split()[1] not in ak and BREAK in ak
+
+
+@needs_ansible
+@pytest.mark.parametrize("options", ['from="10.0.0.0/8"', 'restrict,command="/bin/false"', "cert-authority", "no-touch-required"])
+def test_a_restricted_copy_of_the_breakglass_key_is_not_a_way_back_in(tmp_path, collections, options):
+    restricted = BREAK.replace("verify-required", options, 1)
+    r, ak = guard_run(tmp_path, collections, fresh(), ak_text=f"{KEEP}\n{PLAIN}\n{restricted}\n")
+    assert r.returncode != 0 and PLAIN in ak
+
+
+@needs_ansible
+def test_removal_needs_every_node_to_have_the_breakglass_key_before_any_loses_its_plain_key(tmp_path, collections):
+    """site.yml runs the play with serial: 1. The third host lacks the break-glass key: nobody may lose anything."""
+    has = f"{KEEP}\n{PLAIN}\n{BREAK}\n"
+    lacks = f"{KEEP}\n{PLAIN}\n"
+    files = {"manderly": has, "dalt": has, "jast": lacks}
+    r, _ = guard_run(tmp_path, collections, fresh(), per_host=files)
+    out = r.stdout + r.stderr
+    assert r.returncode != 0 and "A break-glass key is in each node's authorized_keys" in out, out
+    for h, text in files.items():
+        assert (tmp_path / f"ak_{h}").read_text() == text, f"{h} was changed although the gate failed on another host"
+    # with the key everywhere, every host loses exactly the plain key, host by host
+    files["jast"] = has
+    r, _ = guard_run(tmp_path, collections, fresh(), per_host=files)
+    assert r.returncode == 0, r.stdout + r.stderr
+    for h in files:
+        text = (tmp_path / f"ak_{h}").read_text()
+        assert PLAIN.split()[1] not in text and KEEP in text and BREAK in text, h
+
+
+@needs_ansible
+def test_removal_stops_before_any_removal_when_a_host_cannot_be_reached(tmp_path, collections):
+    has = f"{KEEP}\n{PLAIN}\n{BREAK}\n"
+    files = {"manderly": has, "dalt": has, "jast": has}
+    r, _ = guard_run(tmp_path, collections, fresh(), per_host=files, down=("jast",))
+    out = r.stdout + r.stderr
+    assert r.returncode != 0 and "UNREACHABLE" in out.upper(), out
+    for h, text in files.items():
+        assert (tmp_path / f"ak_{h}").read_text() == text, h
+
+
+@needs_ansible
+@pytest.mark.parametrize("auth", [None, PLAIN_AUTH, "", "publickey ssh-ed25519-cert-v01@openssh.com", "# publickey x-cert-v01@openssh.com AA\n"])
+def test_removal_needs_ansibles_own_connection_to_use_a_certificate(tmp_path, collections, auth):
+    r, ak = guard_run(tmp_path, collections, fresh(), auth=auth)
+    out = r.stdout + r.stderr
+    assert r.returncode != 0 and PLAIN in ak, out
+    assert "authenticated with a certificate" in out, out
+    # one node whose connection is not certificate-authenticated is enough (here: all share the variable, so all)
+    r, ak = guard_run(tmp_path, collections, fresh(), auth=f"{PLAIN_AUTH}{CERT_AUTH}")
+    assert r.returncode == 0 and PLAIN.split()[1] not in ak, "a certificate line among others is what counts"
 
 
 @needs_ansible

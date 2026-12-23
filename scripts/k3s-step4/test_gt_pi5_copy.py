@@ -814,7 +814,7 @@ def test_real_rsync_copies_bracket_named_and_file_units_literally(env, capsys):
     assert "pvc-\\[x\\]_a_b/***" in out
 
 
-@pytest.mark.parametrize("user", ["-oProxyCommand=touch /tmp/x", "a b", "root@evil", "", "Bob"])
+@pytest.mark.parametrize("user", ["-oProxyCommand=touch /tmp/x", "a b", "root@evil", "", "Bob", "root\n"])
 def test_ssh_user_must_be_a_plain_name(env, user):
     assert env.run("--ssh-user", user) == 2
     assert "ProxyCommand" not in env.shimlog()

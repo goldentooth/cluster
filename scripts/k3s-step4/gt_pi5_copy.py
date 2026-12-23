@@ -853,7 +853,7 @@ def main(argv=None, today=None):
             raise Refuse("run as root (ownership must be preserved); --allow-nonroot is for tests")
         if a.verify_only and not a.go:
             raise Refuse("--verify-only needs --go")
-        if a.ssh_user is not None and not SSH_USER_RE.match(a.ssh_user):
+        if a.ssh_user is not None and not SSH_USER_RE.fullmatch(a.ssh_user):   # match() lets "root\n" through
             # it becomes USER@node, ssh's own argument: "-oProxyCommand=..." would be read as an option
             raise Refuse(f"--ssh-user {a.ssh_user!r} is not a plain user name")
         if not a.restore_plan:

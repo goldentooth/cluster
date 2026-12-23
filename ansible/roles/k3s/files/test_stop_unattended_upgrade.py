@@ -258,10 +258,27 @@ def test_lock_held_by_other_after_stop_fails(fx):
         holder.wait()
 
 
-def test_changed_when_expression_semantics():
-    """The role's changed_when: marker lines, and 'nothing to stop' must not count."""
-    def changed(out):
-        lines = out.splitlines()
-        return "stopped" in lines or "repaired" in lines
-    assert changed("stopped\n") and changed("stopped\nrepaired\n") and changed("repaired\n")
-    assert not changed("nothing to stop\n")
+def _stop_task():
+    yaml = pytest.importorskip("yaml")
+    tasks = yaml.safe_load((Path(__file__).parent.parent / "tasks" / "main.yml").read_text())
+    return next(t for t in tasks if t.get("name") == "Stop a running unattended-upgrade")
+
+
+@pytest.mark.parametrize("lines,expected", [
+    (["stopped"], True),
+    (["repaired"], True),
+    (["stopped", "repaired"], True),
+    (["nothing to stop"], False),
+])
+def test_role_changed_when_expression(lines, expected):
+    jinja2 = pytest.importorskip("jinja2")
+    expr = _stop_task()["changed_when"]
+    env = jinja2.Environment()
+    got = env.compile_expression(expr)(k3s_uu={"stdout": "\n".join(lines) + "\n", "stdout_lines": lines})
+    assert bool(got) is expected
+
+
+def test_role_passes_wait_from_variable():
+    task = _stop_task()
+    assert task["environment"]["GT_UU_WAIT"] == "{{ k3s_uu_stop_wait }}"
+    assert task["register"] == "k3s_uu"

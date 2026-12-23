@@ -38,7 +38,9 @@
     port: "{{ ssh_ca_url | urlsplit('port') | default(443, true) }}"
     timeout: 10
   register: ssh_ca_ca_reach
-  failed_when: false
+  # Not failed_when: false, which would make `is failed` below always false and the refusal dead.
+  ignore_errors: true
+  check_mode: false
 
 - name: Collect the problems
   ansible.builtin.set_fact:

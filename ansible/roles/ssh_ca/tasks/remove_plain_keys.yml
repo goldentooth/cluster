@@ -1,7 +1,10 @@
 # Removal of the old plain keys. Nothing else in this role removes a key.
-# It refuses unless the proof ledger (infra/ssh-ca/agents/prove/prove-nodes) shows, for EVERY host of
-# ssh_ca_proof_groups (all of inventory, not just the ones --limit selects), a certificate login newer than
-# ssh_ca_proof_max_age_days and a CA-down drill newer than the same age. The check runs on the controller, once.
+# It refuses unless the proof ledger (infra/ssh-ca/agents/prove/prove-nodes) shows, for EVERY host of the inventory
+# groups pi5, pi4 and k3s (not just the ones --limit selects; the play's hosts must be among them), a certificate
+# login newer than ssh_ca_proof_max_age_days with a numeric serial and an agent- principal, a CA-down drill newer
+# than the same age that covered every one of those hosts, and a ledger file that only the controller's user can
+# write. It also needs the operator's attestation that the controller itself already connects with a certificate,
+# and a break-glass key actually present in each node's authorized_keys. The ledger check runs once, on the controller.
 - name: Key bodies of the two lists
   ansible.builtin.set_fact:
     ssh_ca_remove_bodies: "{{ ssh_ca_plain_keys_to_remove | map('regex_search', '[A-Za-z0-9+/=]{40,}') | list }}"
@@ -15,10 +18,43 @@
       - ssh_ca_proof_ledger | length > 0
       - ssh_ca_breakglass_keys | length > 0
       - ssh_ca_remove_bodies | intersect(ssh_ca_breakglass_bodies) | length == 0
+      - ssh_ca_remove_confirm_controller_cert | bool
     fail_msg: >-
       Removal needs ssh_ca_plain_keys_to_remove (non-empty), ssh_ca_proof_ledger (a path on the controller),
-      ssh_ca_breakglass_keys (non-empty: a way in must remain), and no key may be in both lists.
+      ssh_ca_breakglass_keys (non-empty: a way in must remain), no key in both lists, and
+      ssh_ca_remove_confirm_controller_cert=true: you attest that the controller's own ssh to the nodes already uses
+      a certificate (otherwise removing the plain key cuts Ansible off).
     quiet: true
+  run_once: true
+
+- name: Hosts that must be proven (every host of pi5, pi4 and k3s, whatever --limit and any narrowing says)
+  ansible.builtin.set_fact:
+    ssh_ca_proof_hosts: "{{ (groups.get('pi5', []) + groups.get('pi4', []) + groups.get('k3s', [])) | unique | sort }}"
+    ssh_ca_unproven_play_hosts: "{{ ansible_play_hosts_all | difference(groups.get('pi5', []) + groups.get('pi4', []) + groups.get('k3s', [])) }}"
+  run_once: true
+
+- name: The user running ansible on the controller
+  ansible.builtin.command: id -u
+  delegate_to: localhost
+  become: false
+  run_once: true
+  register: ssh_ca_ctl_uid
+  changed_when: false
+  check_mode: false
+
+- name: The ledger file
+  ansible.builtin.stat:
+    path: "{{ ssh_ca_proof_ledger }}"
+    follow: false
+  delegate_to: localhost
+  become: false
+  run_once: true
+  register: ssh_ca_ledger_stat
+  check_mode: false
+
+- name: Problems with the ledger file itself (missing, not a regular file, not ours, too open)
+  ansible.builtin.set_fact:
+    ssh_ca_ledger_file_problems: "{{ ssh_ca_ledger_stat.stat | ssh_ca_ledger_file_problems(ssh_ca_proof_ledger, ssh_ca_ctl_uid.stdout) }}"
   run_once: true
 
 - name: The ledger
@@ -29,28 +65,53 @@
   run_once: true
   register: ssh_ca_ledger
   failed_when: false
-
-- name: Hosts that must be proven (all of the groups, whatever --limit says)
-  ansible.builtin.set_fact:
-    ssh_ca_proof_hosts: "{{ ssh_ca_proof_groups | map('extract', groups) | flatten | unique | sort }}"
-  run_once: true
+  when: ssh_ca_ledger_file_problems | length == 0
 
 - name: What the ledger says against the proof needed
   ansible.builtin.set_fact:
     ssh_ca_ledger_problems: >-
-      {{ ['cannot read the proof ledger ' ~ ssh_ca_proof_ledger] if ssh_ca_ledger is failed
-         else (ssh_ca_ledger.content | default('') | b64decode | ssh_ca_proof_problems(ssh_ca_proof_hosts, ssh_ca_proof_max_age_days)) }}
+      {{ ssh_ca_ledger_file_problems
+         if ssh_ca_ledger_file_problems | length > 0
+         else (['cannot read the proof ledger ' ~ ssh_ca_proof_ledger ~ ': ' ~ (ssh_ca_ledger.msg | default('unknown error'))]
+               if 'content' not in ssh_ca_ledger
+               else (ssh_ca_ledger.content | b64decode | ssh_ca_proof_problems(ssh_ca_proof_hosts, ssh_ca_proof_max_age_days))) }}
   run_once: true
 
 - name: The ledger allows the removal
   ansible.builtin.assert:
-    that: ssh_ca_proof_hosts | length > 0 and ssh_ca_ledger_problems | length == 0
+    that:
+      - ssh_ca_proof_hosts | length > 0
+      - ssh_ca_unproven_play_hosts | length == 0
+      - ssh_ca_ledger_problems | length == 0
     fail_msg: >-
-      Plain keys are NOT removed. {{ ssh_ca_ledger_problems | join('; ') }}.
+      Plain keys are NOT removed.
+      {{ ('These play hosts are not in pi5, pi4 or k3s, so nothing could have proven them: '
+          ~ (ssh_ca_unproven_play_hosts | join(', ')) ~ '. ') if ssh_ca_unproven_play_hosts | length > 0 else '' }}
+      {{ ssh_ca_ledger_problems | join('; ') }}.
       Needed: a certificate login newer than {{ ssh_ca_proof_max_age_days }} days for every one of
-      {{ ssh_ca_proof_hosts | join(', ') }}, and a ca_down_drill newer than that (prove-nodes).
+      {{ ssh_ca_proof_hosts | join(', ') }}, and a ca_down_drill newer than that covering all of them (prove-nodes).
     success_msg: "Proof ledger ok for {{ ssh_ca_proof_hosts | join(', ') }}"
   run_once: true
+
+- name: The authorized_keys on the node
+  ansible.builtin.slurp:
+    src: "{{ ssh_ca_removal_target }}"
+  register: ssh_ca_target_ak
+  failed_when: false
+  check_mode: false
+
+# Any host failing stops the whole play: no node loses its plain key while another cannot be shown to keep a way in.
+- name: A break-glass key is really in this node's authorized_keys
+  ansible.builtin.assert:
+    that:
+      - "'content' in ssh_ca_target_ak"
+      - ssh_ca_breakglass_keys | ssh_ca_keys_present_in(ssh_ca_target_ak.content | default('') | b64decode) | length > 0
+    fail_msg: >-
+      Plain keys are NOT removed: none of ssh_ca_breakglass_keys is in {{ ssh_ca_removal_target }} on
+      {{ inventory_hostname }} ({{ 'unreadable: ' ~ ssh_ca_target_ak.msg | default('') if 'content' not in ssh_ca_target_ak else 'read ok' }});
+      run the enrollment (it adds them) first.
+    quiet: true
+  any_errors_fatal: true
 
 - name: The proof is in
   ansible.builtin.set_fact:

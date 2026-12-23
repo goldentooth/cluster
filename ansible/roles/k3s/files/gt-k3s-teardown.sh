@@ -339,7 +339,7 @@ fi
 # before 4.4), whose pod mounts and KUBE- rules kill would tear out from under it
 if [ "$MODE" != cilium-cleanup ]; then
   for _s in kubelet containerd; do
-    unit_busy "$_s" && die "$_s.service is active (the old cluster's); this node is not a k3s node to tear down"
+    unit_busy "$_s" && die "$_s.service is active (the old cluster's, or the distro unit restarted beside k3s); refusing. On a k3s node: systemctl disable --now $_s, then rerun"
   done
 fi
 
